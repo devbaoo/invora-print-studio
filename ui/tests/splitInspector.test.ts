@@ -23,9 +23,10 @@ const result = {
   result_id: 4, part_count: 2, all_watertight: true, warnings: [],
   preview_parts: [{ part_index: 1, name: 'Head' }, { part_index: 0, name: 'Torso' }],
   reports: [{
+    peg_part: 1, socket_part: 0,
     joints: [{ id: 0, kind: 'KeyedPeg', depth_mm: 4, radius_mm: 2 }],
     watertight_a: true, watertight_b: true, min_wall_ok: true, warnings: [],
-    interlock_depth_mm: 4, measured_radial_clear_mm: 0.19, measured_axial_clear_mm: 0.24,
+    interlock_depth_mm: 3.76, measured_radial_clear_mm: 0.19, measured_axial_clear_mm: 0.24,
     min_measured_wall_mm: 2.5, volume_error_pct: 0.1, cap_gap_mm: 0.001,
   }],
 };
@@ -84,7 +85,7 @@ test('reordered preview uses actual pair, measured clearances and localized visi
   const html = render({ showSplit: true, result, hiddenPartIds: [1] });
   assert.match(text(html), /Ghép lại.*Tách rời/);
   assert.match(text(html), /Chốt: Đầu và cổ.*Lỗ: Thân/);
-  assert.match(text(html), /Chốt khóa.*2,00 mm.*4,00 mm/);
+  assert.match(text(html), /Chốt khóa.*2,00 mm.*chốt dài 3,76 mm.*lỗ sâu 4,00 mm/);
   assert.match(text(html), /0,19 mm.*0,24 mm/);
   assert.match(html, /aria-label="Hiện Đầu và cổ"/);
   assert.doesNotMatch(text(html), /Gợi ý tự động|Làm mượt/);
@@ -92,11 +93,84 @@ test('reordered preview uses actual pair, measured clearances and localized visi
 
 test('assembly order follows solver part indices rather than list or cut order', () => {
   const preview = {
-    ...result, part_count: 3, assembly_order: [2, 1], reports: [...result.reports, ...result.reports],
+    ...result, part_count: 3, assembly_order: [2, 1], reports: [...result.reports, { ...result.reports[0], peg_part: 2 }],
     preview_parts: [...result.preview_parts, { part_index: 2, name: 'Left arm' }],
   };
   const html = render({ result: preview, showSplit: true });
   assert.match(text(html), /Thứ tự lắp.*1\. Tay trái.*2\. Đầu và cổ/);
+});
+
+test('multi-level inspection uses report endpoints even if the same part has two pegs', () => {
+  const preview = {
+    ...result, part_count: 3, assembly_order: [2, 1],
+    preview_parts: [...result.preview_parts, { part_index: 2, name: 'Upper' }],
+    reports: [
+      { ...result.reports[0], peg_part: 2, socket_part: 1 },
+      { ...result.reports[0], peg_part: 2, socket_part: 0, measured_radial_clear_mm: 0.31 },
+    ],
+  };
+  const props = { result: preview, showSplit: true, lang: 'en', selectedPartId: 2 };
+  const first = text(render({ ...props, focusedReportIndex: 0 }));
+  assert.match(first, /Peg: Upper\s+Socket: Head and neck/);
+  assert.match(first, /peg length 3\.76 mm.*socket depth 4\.00 mm/);
+  assert.match(first, /0\.19 mm/);
+  assert.doesNotMatch(first, /0\.31 mm/);
+  const second = render({ ...props, focusedReportIndex: 1 });
+  assert.match(text(second), /Peg: Upper\s+Socket: Torso/);
+  assert.match(text(second), /0\.31 mm/);
+  assert.match(second, /<select[^>]+aria-label="Connector"/);
+});
+
+test('a belt transfers earlier sockets to the upper torso without changing report order', () => {
+  const preview = {
+    ...result, part_count: 3, assembly_order: [2, 1],
+    preview_parts: [result.preview_parts[0], { part_index: 0, name: 'Lower torso' }, { part_index: 2, name: 'Upper torso' }],
+    reports: [
+      { ...result.reports[0], socket_part: 2 },
+      { ...result.reports[0], peg_part: 2 },
+    ],
+  };
+  const html = text(render({ result: preview, showSplit: true }));
+  assert.match(html, /Chốt: Đầu và cổ\s+Lỗ: Thân trên/);
+  assert.match(html, /Thứ tự lắp.*1\. Thân trên.*2\. Đầu và cổ/);
+  assert.match(html, /Thân dưới/);
+});
+
+test('five standard cuts and a waist retain the part and connector totals', () => {
+  const labels = ['Lower torso', 'Head', 'Right arm', 'Left arm', 'Right leg', 'Left leg', 'Upper torso'];
+  const preview = {
+    ...result, part_count: 7, assembly_order: [6, 1, 2, 3, 4, 5],
+    preview_parts: labels.map((name, part_index) => ({ name, part_index })),
+    reports: [6, 6, 6, 0, 0, 0].map((socket_part, i) => ({...result.reports[0], socket_part, peg_part: i + 1})),
+  };
+  const html = text(render({ result: preview, showSplit: true, focusedReportIndex: 5 }));
+  assert.match(html, /7 phần.*6 mối ghép/);
+  assert.match(html, /Chốt: Thân trên\s+Lỗ: Thân dưới/);
+});
+
+test('missing seam ownership never fabricates a torso socket', () => {
+  for (const socket_part of [1, 99, undefined]) {
+    const preview = { ...result, reports: [{ ...result.reports[0], socket_part }] };
+    const html = render({ result: preview, showSplit: true, canExport: false });
+    assert.doesNotMatch(text(html), /Chốt:|Lỗ:|Xem chốt và lỗ/);
+  }
+});
+
+test('only named conflicts have an error marker and the corrective action remains visible', () => {
+  const message = 'Dời đường cắt ra xa khớp.';
+  const html = render({ splitError: { message, cutIds: [7] } });
+  assert.equal(html.match(/data-conflict="true"/g)?.length, 1);
+  assert.match(html, /role="alert"/);
+  assert.ok(text(html).includes(message));
+  assert.doesNotMatch(render(), /data-conflict="true"/);
+});
+
+test('direct analysis action is present only in review and disabled on invalid results', () => {
+  const action = (html: string) => html.split('<button').find(b => /Phân tích các phần/.test(b));
+  const ready = action(render({ showSplit: true, result }));
+  assert.ok(ready && !ready.includes('disabled'));
+  assert.match(action(render({ showSplit: true, result, canExport: false })) ?? '', /disabled/);
+  assert.equal(action(render()), undefined);
 });
 
 test('blocked seam result cannot export or claim a ready fit; color results have no paired seam', () => {

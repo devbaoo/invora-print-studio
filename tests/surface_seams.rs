@@ -185,7 +185,7 @@ fn full_resolution_cut_tracks_a_moved_handle_and_refuses_crossings() {
 }
 
 #[test]
-fn nested_loops_must_not_transfer_the_socket_to_another_part() {
+fn nested_loops_allow_whole_transfers_but_reject_socket_damage() {
     let mut source = prism();
     for v in &mut source[0].mesh.v {
         v.z *= 4.;
@@ -198,11 +198,61 @@ fn nested_loops_must_not_transfer_the_socket_to_another_part() {
             Vec3::new(-12., 12., z),
         ]
     };
-    let cuts = [35., 10.]
-        .map(|z| MultiCutItem::Seam(surface_seam_from_points(&source, &knots(z)).unwrap()));
-    assert!(split_multi_ex(&source, &cuts, false, BED)
-        .unwrap_err()
-        .contains("earlier"));
+    let cut = |z, id| {
+        let mut s = surface_seam_from_points(&source, &knots(z)).unwrap();
+        s.spec.id = id;
+        MultiCutItem::Seam(s)
+    };
+    let first = cut(35., 71);
+    let cuts = [first.clone(), cut(10., 14)];
+    let result = split_multi_ex(&source, &cuts, false, BED).unwrap();
+    assert_eq!(result.assembly_order, [2, 1]);
+    assert_eq!(
+        (
+            result.joint_pairs[0].socket_part,
+            result.joint_pairs[0].peg_part
+        ),
+        (2, 1)
+    );
+    assert_eq!(result.parts[1].explode_dir, Vec3::Z * 2.);
+    let reversed =
+        split_multi_ex(&source, &[cuts[1].clone(), cuts[0].clone()], false, BED).unwrap();
+    assert_eq!(reversed.assembly_order, [1, 2]);
+    assert_eq!(
+        (
+            reversed.joint_pairs[1].socket_part,
+            reversed.joint_pairs[1].peg_part
+        ),
+        (1, 2)
+    );
+    let mut flip = cut(35., 33);
+    if let MultiCutItem::Seam(s) = &mut flip {
+        s.spec.normal = -s.spec.normal;
+    }
+    let flipped = split_multi_ex(&source, &[cuts[1].clone(), flip], false, BED).unwrap();
+    assert_eq!(
+        (
+            flipped.joint_pairs[0].socket_part,
+            flipped.joint_pairs[0].peg_part
+        ),
+        (0, 2)
+    );
+    assert_eq!(
+        (
+            flipped.joint_pairs[1].socket_part,
+            flipped.joint_pairs[1].peg_part
+        ),
+        (1, 2)
+    );
+    assert_eq!(flipped.assembly_order, [2, 1]);
+    assert_eq!(flipped.parts[1].explode_dir, Vec3::Z * 2.);
+    for z in [33., 35.6, 35.] {
+        let error = split_multi_ex(&source, &[first.clone(), cut(z, 14)], false, BED).unwrap_err();
+        assert!(
+            error.starts_with("seam:14,71:damage:"),
+            "missing conflicting IDs for z={z}: {error}"
+        );
+    }
     let mut several = source.clone();
     several.push(source[0].clone());
     assert!(surface_seam_from_points(&several, &knots(4.)).is_err());
@@ -248,4 +298,87 @@ fn manual_raised_arm_uses_the_local_axis_not_world_height() {
     let mut too_small = r.clone();
     assert!(arrange_surface_parts(&mut too_small, [12., 12., 12.]).is_err());
     assert_eq!(too_small.parts[0].part.mesh.v, r.parts[0].part.mesh.v);
+}
+
+// Geometry sampled along the original belt, not inferred by the engine.
+#[test]
+#[ignore = "local 3MF: set INVORA_VEGETA_3MF"]
+fn waist_keeps_all_six_joints_in_either_cut_order() {
+    let path = std::env::var_os("INVORA_VEGETA_3MF").expect("set INVORA_VEGETA_3MF");
+    let source = load_parts(std::path::Path::new(&path)).unwrap();
+    let belt = [
+        [124.89049, 127.15267],
+        [125.48691, 121.892075],
+        [127.26076, 115.75001],
+        [131.65036, 110.08458],
+        [139.01833, 107.12738],
+        [146.64659, 109.038925],
+        [152.64105, 113.82232],
+        [155.7612, 120.468346],
+        [156.24423, 127.33738],
+        [155.72385, 134.46439],
+        [152.80527, 141.24158],
+        [146.8471, 146.67105],
+        [138.78702, 147.68959],
+        [131.69736, 145.14555],
+        [127.03293, 139.57968],
+        [125.20569, 133.00522],
+    ]
+    .map(|[x, y]| Vec3::new(x, y, 133.5));
+    let mut waist = surface_seam_from_points(&source, &belt).unwrap();
+    waist.spec.id = 55;
+    let mut seams = suggest_surface_seams(&source);
+    assert_eq!(seams.len(), 5);
+    seams.push(waist);
+    for name in ["waist-last", "waist-first"] {
+        let items: Vec<_> = seams.iter().cloned().map(MultiCutItem::Seam).collect();
+        let mut result =
+            split_multi_ex(&source, &items, false, BED).expect("waist and intact prior joints");
+        assert_eq!(result.parts.len(), 7);
+        assert_eq!(result.reports.len(), 6);
+        assert!(result.all_watertight);
+        assert!(result.reports.iter().all(|r| r.joints.len() == 1
+            && r.min_measured_wall_mm >= 1.6
+            && r.cap_gap_mm < 0.001
+            && r.volume_error_pct < 0.5));
+        let mut order = result.assembly_order.clone();
+        order.sort_unstable();
+        assert_eq!(order, [1, 2, 3, 4, 5, 6]);
+        let pairs = result
+            .joint_pairs
+            .iter()
+            .map(|p| (p.socket_part, p.peg_part))
+            .collect::<Vec<_>>();
+        let expected = if name == "waist-last" {
+            [(6, 1), (6, 2), (6, 3), (0, 4), (0, 5), (0, 6)]
+        } else {
+            [(0, 1), (1, 2), (1, 3), (1, 4), (0, 5), (0, 6)]
+        };
+        assert_eq!(pairs, expected);
+        for ((socket, peg), report) in pairs.iter().copied().zip(&result.reports) {
+            let delta = result.parts[peg].explode_dir - result.parts[socket].explode_dir;
+            assert!(delta.distance(report.plane_normal) < 1e-5);
+        }
+        let out = std::env::var_os("INVORA_WAIST_OUT").map(PathBuf::from);
+        let joints:Vec<_>=pairs.iter().zip(&result.reports).map(|(&(socket,peg),r)|serde_json::json!({"socket":socket,"peg":peg,"center":r.plane_origin.to_array(),"normal":r.plane_normal.to_array(),"min_wall":r.min_measured_wall_mm,"depth":r.joints[0].depth_mm,"radius":r.joints[0].radius_mm,"axial":r.measured_axial_clear_mm,"radial":r.measured_radial_clear_mm})).collect();
+        let metadata = serde_json::json!({"assembly_order":result.assembly_order,"joints":joints});
+        eprintln!("{name}: {metadata}");
+        if let Some(dir) = &out {
+            std::fs::write(dir.join(format!("{name}.json")), metadata.to_string()).unwrap();
+        }
+        for variant in ["assembled", "plate"] {
+            if variant == "plate" {
+                arrange_surface_parts(&mut result, BED).unwrap();
+            }
+            if let Some(dir) = &out {
+                let parts: Vec<_> = result
+                    .parts
+                    .iter()
+                    .map(|p| (p.part.name.as_str(), &p.part.mesh))
+                    .collect();
+                write_3mf(&dir.join(format!("{name}-{variant}.3mf")), &parts).unwrap();
+            }
+        }
+        seams.rotate_right(1);
+    }
 }

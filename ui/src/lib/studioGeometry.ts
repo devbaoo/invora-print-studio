@@ -79,10 +79,52 @@ export function changeKnot(knots: Point[], index: number, point: Point | null, i
   return {stroke,origin};
 }
 
-/** Explode translates the mesh; the joint centre itself always comes from its split report. */
-export function jointPair(center: Point, offset: Offset, torsoTranslation: Vector3, partTranslation: Vector3) {
+type Pair = { socket_part: number; peg_part: number };
+type Report = Partial<Pair> & { joints: readonly unknown[] };
+
+/** A report follows the cut, not a part index. Both mating faces can move to later parts. */
+export function visibleJoint<T extends Report>(
+  reports: readonly T[], visibleIds: readonly number[], selectedPartId: number | null, focusedReportIndex: number | null,
+): (T & Pair) | undefined {
+  const valid = (r?: T): r is T & Pair => !!r && r.joints.length > 0 && r.socket_part != null && r.peg_part != null &&
+    r.socket_part !== r.peg_part && visibleIds.includes(r.socket_part) && visibleIds.includes(r.peg_part);
+  if (focusedReportIndex !== null) {
+    const report = reports[focusedReportIndex];
+    return valid(report) ? report : undefined;
+  }
+  const pairs = reports.filter(valid);
+  if (selectedPartId === null) return pairs[0];
+  return pairs.find(r => r.peg_part === selectedPartId) ?? pairs.find(r => r.socket_part === selectedPartId);
+}
+
+/** The engine already summed signed parent displacements. Never normalize this vector. */
+export function explodeOffset([x,y,z]: Point, amount: number) {
+  return new Vector3(x, z, -y).multiplyScalar(amount);
+}
+
+export function jointPair(center: Point, offset: Offset, socketTranslation: Vector3, pegTranslation: Vector3) {
   const p = toScene(center,offset);
-  return {socket:p.clone().add(torsoTranslation), peg:p.add(partTranslation)};
+  return {socket:p.clone().add(socketTranslation), peg:p.add(pegTranslation)};
+}
+
+/** A failed preview may involve a hidden guide. Reveal that guide only until the error clears. */
+export function guideState(cut: {id:number; enabled:boolean}, hidden: readonly number[], conflicts: readonly number[]) {
+  if (!cut.enabled) return 'hidden';
+  if (conflicts.includes(cut.id)) return 'conflict';
+  return hidden.includes(cut.id) ? 'hidden' : 'visible';
+}
+
+export function draftConflict(error: {cutIds: readonly number[]} | null | undefined, seamTool: boolean, closed: boolean) {
+  return seamTool && closed && error?.cutIds.length === 0;
+}
+
+/** Broad regions first, then subassemblies: a waist mask must not repaint both arms. */
+export function coverageOrder<T extends {mask:Uint8Array}>(layers: T[]): T[] {
+  return layers.map(layer => {
+    let count=0;
+    for (const value of layer.mask) count+=value;
+    return {layer,count};
+  }).sort((a,b)=>b.count-a.count).map(entry=>entry.layer);
 }
 
 export function endsDrag(start: {pointerId:number;x:number;y:number}, event: Pick<PointerEvent,'pointerId'|'clientX'|'clientY'>, cancelled: boolean) {

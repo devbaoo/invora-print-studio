@@ -83,6 +83,12 @@
 .si-item span { flex: 1; }
 .si-item small { width: 38%; color: var(--studio-ink-secondary); font-weight: 450; }
 .si-item:not([aria-pressed=true]) svg { color: var(--studio-ink-secondary); }
+.si-row[data-conflict=true] { background: var(--studio-err-soft); border-color: var(--studio-err); }
+.si-row[data-conflict=true] :is(.si-item, .si-item svg), .split-inspector .si-conflict[role=alert] { color: var(--studio-err); }
+.si-row[data-conflict=true][data-active=true] { box-shadow: inset 3px 0 var(--studio-err); }
+.si-conflict { display: grid; gap: 3px; max-height: 16vh; overflow-y: auto; font-size: 13px; }
+.si-line > select.si-connector { width: auto; max-width: 68%; }
+.si-review-actions { grid-template-columns: 1fr 1.25fr; }
 .si-field { display: flex; flex-wrap: wrap; gap: 4px; }
 .si-field label { flex: 1; color: var(--studio-ink-secondary); }
 .si-field small { flex-basis: 100%; color: var(--studio-err); text-align: right; }

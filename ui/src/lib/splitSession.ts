@@ -29,6 +29,12 @@ export function openInitialDocument(loads: ReturnType<typeof createSplitSession>
   };
 }
 
+type Basis = {result_id:number; smooth:boolean; req:{material:string; nozzle:string; archetype_override:string|null}};
+export function matchesBasis(a: Basis, b: Basis) {
+  return a.result_id === b.result_id && a.smooth === b.smooth && a.req.material === b.req.material &&
+    a.req.nozzle === b.req.nozzle && a.req.archetype_override === b.req.archetype_override;
+}
+
 export function cutMode(cuts: CutSpecDto[]) {
   const enabled = cuts.filter(c => c.enabled);
   const seams = enabled.filter(c => c.stroke_kind === 'seam');
@@ -42,16 +48,50 @@ export function canExport(result: MultiSplitResponseDto | null, seamCount: numbe
   if (!result || !Number.isSafeInteger(result.result_id) || result.result_id <= 0) return false;
   if (!seamCount) return true;
   const ids = new Set(result.preview_parts.map(p => p.part_index));
-  return result.all_watertight && result.part_count === seamCount + 1 &&
-    ids.size === result.part_count && ids.has(0) && result.reports.length === seamCount &&
-    result.reports.every((r, i) => ids.has(i + 1) && r.watertight_a && r.watertight_b && r.min_wall_ok &&
-      r.interlock_depth_mm > 0 && r.joints.length > 0 && r.joints.every(j => j.radius_mm > 0 && j.depth_mm > 0));
+  const order = result.assembly_order;
+  if (!result.all_watertight || result.part_count !== seamCount + 1 || ids.size !== result.part_count ||
+    !ids.has(0) || result.reports.length !== seamCount || order?.length !== seamCount) return false;
+  const edges = new Set<string>();
+  for (const r of result.reports) {
+    if (!pairOwners([...ids],r) || !r.watertight_a || !r.watertight_b || !r.min_wall_ok ||
+      !(r.interlock_depth_mm > 0) || !r.joints.length || r.joints.some(j => !(j.radius_mm > 0 && j.depth_mm > 0))) return false;
+    const key = [r.socket_part,r.peg_part].sort().join(':');
+    if (edges.has(key)) return false;
+    edges.add(key);
+  }
+  const placed = new Set([0]);
+  for (const id of order) {
+    if (placed.has(id) || !ids.has(id) || !result.reports.some(r =>
+      (r.peg_part === id && placed.has(r.socket_part!)) || (r.socket_part === id && placed.has(r.peg_part!)))) return false;
+    placed.add(id);
+  }
+  return true;
 }
 
-/** Seam reports pair the socket on part zero with the peg on the selected part. */
-export function inspectPair(ids: number[], index: number) {
-  if (index <= 0 || !ids.includes(index) || !ids.includes(0)) return null;
-  return ids.filter(i => i !== 0 && i !== index);
+type Owners = { socket_part?:number; peg_part?:number };
+function pairOwners(ids: number[], pair: Owners) {
+  const { socket_part:socket, peg_part:peg } = pair;
+  return socket != null && peg != null && socket !== peg && ids.includes(socket) && ids.includes(peg)
+    ? { socket, peg } : null;
+}
+
+export function inspectPair(ids: number[], pair: Owners) {
+  const owners = pairOwners(ids,pair);
+  return owners ? ids.filter(i => i !== owners.socket && i !== owners.peg) : null;
+}
+
+/** The job must still describe the current export geometry as well as the latest request. */
+export async function readLayout<T extends {result_id:number}>(
+  session: ReturnType<typeof createSplitSession>, layout: {result_id:number}, fetch:()=>Promise<T>,
+) {
+  const current = session.start();
+  try {
+    const result = await fetch();
+    return current() && result.result_id === layout.result_id ? result : null;
+  } catch (err) {
+    if (current()) throw err;
+    return null;
+  }
 }
 
 // Object spread retains this through immutable history edits. JSON IPC never sees it.

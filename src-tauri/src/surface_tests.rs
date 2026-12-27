@@ -96,7 +96,12 @@ fn invalid_seams_and_mixed_modes_are_not_silently_downgraded() {
 
 fn tetra(dx: f32) -> Mesh {
     Mesh {
-        v: vec![Vec3::new(dx, 0., 0.), Vec3::new(dx + 1., 0., 0.), Vec3::new(dx, 1., 0.), Vec3::new(dx, 0., 1.)],
+        v: vec![
+            Vec3::new(dx, 0., 0.),
+            Vec3::new(dx + 1., 0., 0.),
+            Vec3::new(dx, 1., 0.),
+            Vec3::new(dx, 0., 1.),
+        ],
         t: vec![[0, 2, 1], [0, 1, 3], [1, 2, 3], [0, 3, 2]],
     }
 }
@@ -104,20 +109,50 @@ fn tetra(dx: f32) -> Mesh {
 /// Torso plus `detached` parts, each paired with one reported joint.
 fn surface_result(detached: usize) -> MultiSplitResult {
     let part = |name: String, dx| MultiSplitPart {
-        part: PartMesh { name, mesh: tetra(dx) },
+        part: PartMesh {
+            name,
+            mesh: tetra(dx),
+        },
         explode_dir: Vec3::Z,
     };
     let mut parts = vec![part("torso".into(), 0.)];
     parts.extend((1..=detached).map(|i| part(format!("limb{i}"), 10. * i as f32)));
-    let joint = JointSite { id: 0, center_3d: Vec3::ZERO, radius_mm: 4., depth_mm: 6., wall_mm: 2., kind: JointKind::KeyedPeg };
+    let joint = JointSite {
+        id: 0,
+        center_3d: Vec3::ZERO,
+        radius_mm: 4.,
+        depth_mm: 6.,
+        wall_mm: 2.,
+        kind: JointKind::KeyedPeg,
+    };
     let report = SplitReport {
-        plane_origin: Vec3::ZERO, plane_normal: Vec3::Z, cap_area_mm2: 1., joints: vec![joint], min_wall_ok: true,
-        warnings: vec![], watertight_a: true, watertight_b: true, orig_volume_mm3: 1., vol_a_mm3: 1., vol_b_mm3: 1.,
-        clearance_void_mm3: 0., volume_error_pct: 0., min_measured_wall_mm: 2., cap_gap_mm: 0.,
-        measured_radial_clear_mm: 0.2, measured_axial_clear_mm: 0.25, interlock_depth_mm: 6.,
+        plane_origin: Vec3::ZERO,
+        plane_normal: Vec3::Z,
+        cap_area_mm2: 1.,
+        joints: vec![joint],
+        min_wall_ok: true,
+        warnings: vec![],
+        watertight_a: true,
+        watertight_b: true,
+        orig_volume_mm3: 1.,
+        vol_a_mm3: 1.,
+        vol_b_mm3: 1.,
+        clearance_void_mm3: 0.,
+        volume_error_pct: 0.,
+        min_measured_wall_mm: 2.,
+        cap_gap_mm: 0.,
+        measured_radial_clear_mm: 0.2,
+        measured_axial_clear_mm: 0.25,
+        interlock_depth_mm: 6.,
     };
     MultiSplitResult {
         assembly_order: (1..=detached).rev().collect(),
+        joint_pairs: (1..=detached)
+            .map(|i| invora_print_studio::JointPair {
+                socket_part: 0,
+                peg_part: i,
+            })
+            .collect(),
         parts,
         reports: vec![report; detached],
         all_watertight: true,
@@ -136,8 +171,29 @@ fn complete_surface_result_is_published_with_its_id_order_and_source_frame() {
 }
 
 #[test]
+fn socket_can_move_to_a_child_and_peg_can_remain_on_root() {
+    let mut result = surface_result(2);
+    result.joint_pairs[0].socket_part = 2;
+    result.joint_pairs[1].socket_part = 2;
+    result.joint_pairs[1].peg_part = 0;
+    let (dto, out) = prepare_multi(result, true, false, 77).unwrap();
+    assert_eq!(dto.reports[0].socket_part, Some(2));
+    assert_eq!(dto.reports[1].peg_part, Some(0));
+    assert_eq!(dto.reports[1].socket_part, Some(2));
+    assert_eq!(out.joints.count, 2);
+    assert_eq!(out.joints.wall, Some(2.));
+    assert_eq!(out.joints.engagement, Some(6.));
+    assert_eq!(out.joints.diameter, Some(8.));
+}
+
+#[test]
 fn unverified_surface_results_are_never_offered_for_export() {
-    let bad: [fn(&mut MultiSplitResult); 7] = [
+    let bad: [fn(&mut MultiSplitResult); 12] = [
+        |r| r.joint_pairs.clear(),
+        |r| r.joint_pairs[0].socket_part = 3,
+        |r| r.joint_pairs[0].socket_part = 1,
+        |r| r.joint_pairs[0].peg_part = 2,
+        |r| r.joint_pairs[1].socket_part = 1,
         |r| r.assembly_order.clear(),
         |r| r.assembly_order = vec![1, 1],
         |r| r.assembly_order = vec![0, 1],
@@ -149,7 +205,10 @@ fn unverified_surface_results_are_never_offered_for_export() {
     for (i, break_it) in bad.into_iter().enumerate() {
         let mut r = surface_result(2);
         break_it(&mut r);
-        assert!(prepare_multi(r, true, false, 5).is_err(), "case {i} was accepted");
+        assert!(
+            prepare_multi(r, true, false, 5).is_err(),
+            "case {i} was accepted"
+        );
     }
     let mut missing_report = surface_result(2);
     missing_report.reports.pop();
@@ -157,6 +216,7 @@ fn unverified_surface_results_are_never_offered_for_export() {
     // Legacy plane/patch results carry no insertion order and keep their old contract.
     let mut legacy = surface_result(2);
     legacy.assembly_order.clear();
+    legacy.joint_pairs.clear();
     let (_, out) = prepare_multi(legacy, false, false, 6).unwrap();
     assert!(!out.surface);
 }
@@ -214,4 +274,177 @@ fn surface_desktop_roundtrip() {
     }
     let packet = preview_packet(preview, |r| &mut r.preview_parts).unwrap();
     std::fs::write(dir.join("packet.bin"), packet).unwrap();
+}
+
+#[test]
+fn stale_reanalysis_never_uses_source_metrics_or_overwrites_a_newer_layout() {
+    let mut st = AppState::default();
+    let (_, out) = prepare_multi(surface_result(2), true, false, 77).unwrap();
+    st.geometry.start_load(1).unwrap();
+    st.geometry.finish_load(1).unwrap();
+    st.geometry.start_split(1, 77).unwrap();
+    st.geometry.publish(1, 77, out).unwrap();
+    let req = PresetRequest::default();
+    let power = PowerSettings::default();
+    let old = AnalysisTarget {
+        result_id: 77,
+        analysis_id: 1,
+    };
+    let now = AnalysisTarget {
+        result_id: 77,
+        analysis_id: 2,
+    };
+    let output = st.geometry.begin_analysis(old).unwrap();
+    let data = analyze_output(&output, &req, true).unwrap();
+    assert!(!data.smooth, "must use exactly the export policy for seams");
+    st.geometry.begin_analysis(now).unwrap();
+    assert!(st
+        .geometry
+        .finish_analysis(old, &req, &data.analysis)
+        .is_err());
+    assert!(st.preset_for(&req, Some(now)).is_err());
+    st.slicer_metrics = Some(SlicerMetrics {
+        filament_g: 99999.,
+        filament_mm: None,
+        print_hours: 8888.,
+        source_label: "original".into(),
+    });
+    let dto = finish_analysis(&mut st, now, &req, &power, data).unwrap();
+    assert_eq!(dto.joint_count, 2);
+    assert_eq!(dto.mesh_summary.part_count, 3);
+    assert!(dto.cost.filament_g < 99999.0 && dto.cost.print_hours < 8888.0);
+    assert!(dto
+        .bundle
+        .notices
+        .iter()
+        .any(|n| n.code == "joint_strength" && n.kind == "action"));
+    assert!(st.preset_for(&req, Some(old)).is_err());
+    assert!(st.preset_for(&req, Some(now)).is_ok());
+    let other = PresetRequest {
+        nozzle: "0.6".to_owned(),
+        ..req.clone()
+    };
+    assert!(st.preset_for(&other, Some(now)).is_err());
+    let doubled = PresetRequest {
+        batch_qty: 2,
+        ..req.clone()
+    };
+    assert!(st.preset_for(&doubled, Some(now)).is_ok());
+    st.geometry.invalidate(78).unwrap();
+    assert!(st.preset_for(&req, Some(now)).is_err());
+    assert_eq!(st.slicer_metrics.unwrap().filament_g, 99999.);
+}
+
+#[test]
+#[ignore = "Set INVORA_VEGETA_3MF and INVORA_BRIDGE_OUT to a model and scratch directory"]
+fn waist_preset_matches_reopened_plate_and_uses_no_source_slicer_data() {
+    let input = PathBuf::from(std::env::var_os("INVORA_VEGETA_3MF").unwrap());
+    let dir = PathBuf::from(std::env::var_os("INVORA_BRIDGE_OUT").unwrap());
+    let mut st = AppState {
+        current_file: Some(input.clone()),
+        prices: PriceStore::default(),
+        calibration: CalibrationStore::default(),
+        ..Default::default()
+    };
+    st.parts = load_colored_parts(&input)
+        .unwrap()
+        .parts
+        .into_iter()
+        .map(|p| p.part)
+        .collect();
+    let req = PresetRequest::default();
+    let power = PowerSettings::default();
+    st.analysis = Some(analyze_3mf(&input, req.material.process_class(), 0.4, None).unwrap());
+    st.slicer_metrics = parse_3mf_slicer_metadata(&input);
+    let original = st.preset_for(&req, None).unwrap();
+    let old_cost = compute_current_cost(&st, &req, &power, None);
+    // Ordered CAD knots from the real belt test in tests/surface_seams.rs.
+    let belt = [
+        [124.89049, 127.15267],
+        [125.48691, 121.892075],
+        [127.26076, 115.75001],
+        [131.65036, 110.08458],
+        [139.01833, 107.12738],
+        [146.64659, 109.038925],
+        [152.64105, 113.82232],
+        [155.7612, 120.468346],
+        [156.24423, 127.33738],
+        [155.72385, 134.46439],
+        [152.80527, 141.24158],
+        [146.8471, 146.67105],
+        [138.78702, 147.68959],
+        [131.69736, 145.14555],
+        [127.03293, 139.57968],
+        [125.20569, 133.00522],
+    ]
+    .map(|[x, y]| Vec3::new(x, y, 133.5));
+    let mut cuts = suggest_surface_seams(&st.parts)
+        .iter()
+        .map(CutSpecDto::from)
+        .collect::<Vec<_>>();
+    let mut waist = CutSpecDto::from(&surface_seam_from_points(&st.parts, &belt).unwrap());
+    waist.id = 55;
+    cuts.push(waist);
+    let (surface, items) =
+        cut_items(serde_json::from_slice(&serde_json::to_vec(&cuts).unwrap()).unwrap()).unwrap();
+    let result = split_multi_ex(&st.parts, &items, false, BED).unwrap();
+    let (preview, export) = prepare_multi(result, surface, true, 42).unwrap();
+    let pairs = preview
+        .reports
+        .iter()
+        .map(|r| (r.socket_part.unwrap(), r.peg_part.unwrap()))
+        .collect::<Vec<_>>();
+    assert_eq!(pairs, [(6, 1), (6, 2), (6, 3), (0, 4), (0, 5), (0, 6)]);
+    st.geometry.start_load(1).unwrap();
+    st.geometry.finish_load(1).unwrap();
+    st.geometry.start_split(1, 42).unwrap();
+    st.geometry.publish(1, 42, export).unwrap();
+    let target = AnalysisTarget {
+        result_id: 42,
+        analysis_id: 1,
+    };
+    let output = st.geometry.begin_analysis(target).unwrap();
+    let data = analyze_output(&output, &req, true).unwrap();
+    let direct = finish_analysis(&mut st, target, &req, &power, data).unwrap();
+    assert!(direct.arranged && !direct.smooth);
+    assert_eq!(direct.mesh_summary.part_count, 7);
+    assert_eq!(direct.joint_count, 6);
+    assert!(direct.min_wall_mm.unwrap() >= 1.6);
+    let path = dir.join("waist-bridge.3mf");
+    check_destination(Some(&input), &path).unwrap();
+    let parts = output.export_parts(true);
+    let named: Vec<_> = parts.iter().map(|p| (p.name.as_str(), &p.mesh)).collect();
+    write_3mf(&path, &named).unwrap();
+    let mut loaded = analyze_3mf(&path, req.material.process_class(), 0.4, None).unwrap();
+    loaded.file.clone_from(&direct.analysis.file); // Same preset name as the in-memory model.
+    let bundle = generate_process_preset(&req, Some(&loaded), &st.env).unwrap();
+    let cost = compute_cost_breakdown(
+        bundle.cost_estimate.as_ref().unwrap(),
+        req.material,
+        None,
+        &st.prices,
+        &st.calibration,
+        None,
+        &power,
+    );
+    let json = serde_json::json!({ "request":req, "power":power,"pairs":pairs,"assembly_order":preview.assembly_order,
+        "original":{"analysis":st.analysis,"bundle":original,"cost":old_cost},"direct":direct,
+        "reloaded":{"analysis":loaded,"bundle":bundle,"cost":cost} });
+    std::fs::write(
+        dir.join("waist-analysis.json"),
+        serde_json::to_vec_pretty(&json).unwrap(),
+    )
+    .unwrap();
+    assert_eq!(direct.analysis.triangle_count, loaded.triangle_count);
+    assert_eq!(direct.analysis.bed_contact_by_body_mm2.len(), 7);
+    assert_eq!(direct.bundle.preset, bundle.preset);
+    assert_eq!(direct.cost.total_vnd, cost.total_vnd);
+    assert_ne!(
+        original.effective.part_height_mm,
+        direct.bundle.effective.part_height_mm
+    );
+    assert_eq!(st.preset_for(&req, None).unwrap().preset, original.preset);
+    st.geometry.invalidate(43).unwrap();
+    assert!(st.preset_for(&req, Some(target)).is_err());
+    assert!(st.geometry.for_export(42).is_err());
 }

@@ -80,3 +80,62 @@ test('drags do not commit after cancellation; pointer-up always includes its las
   assert.equal(edit.endsDrag(drag,{pointerId:3,clientX:10,clientY:50},false),false);
   assert.equal(edit.endsDrag(drag,{pointerId:3,clientX:30,clientY:50},false),true);
 });
+
+test('a waist can take earlier sockets and a later cut can transfer an earlier peg',()=>{
+  const reports = [
+    {socket_part:6,peg_part:1,joints:[{}]}, // neck now mates with the upper body
+    {socket_part:6,peg_part:2,joints:[{}]},
+    {socket_part:0,peg_part:6,joints:[{}]},
+    {socket_part:2,peg_part:0,joints:[{}]}, // direction reversed wrt root
+  ];
+  const ids = [0,1,2,6];
+  assert.equal(edit.visibleJoint(reports,ids,1,null),reports[0]);
+  assert.equal(edit.visibleJoint(reports,ids,6,2),reports[2]);
+  assert.equal(edit.visibleJoint(reports,[0,2],2,null),reports[3]);
+  assert.equal(edit.visibleJoint(reports,[1,2],1,null),undefined);
+  assert.equal(edit.visibleJoint(reports,[6,2],1,0),undefined);
+  assert.equal(edit.visibleJoint([{joints:[{}]}],ids,null,null),undefined);
+  assert.equal(edit.visibleJoint([{socket_part:2,peg_part:2,joints:[{}]}],ids,2,null),undefined);
+  assert.equal(edit.visibleJoint([{socket_part:6,peg_part:1,joints:[]}],ids,1,null),undefined);
+});
+
+test('exploded translations preserve the cumulative signed offset of both owners, not unit vectors',()=>{
+  const socket=edit.explodeOffset([0,0,1],18);
+  const peg=edit.explodeOffset([0,-1,1],18);
+  const pair=edit.jointPair([120,45,81],{cx:115,cy:51,zBase:2},socket,peg);
+  assert.deepEqual(pair.socket.toArray(),[5,97,6]);
+  assert.deepEqual(pair.peg.toArray(),[5,97,24]);
+  const assembled=edit.explodeOffset([0,-1,1],0);
+  assert.equal(assembled.length(),0);
+});
+
+test('only the enabled rejected guides are red, including hidden conflicts and cut id zero',()=>{
+  const errors=[0,23];
+  const hidden=[0,1];
+  const guide=(id:number, enabled=true)=>edit.guideState({id,enabled},hidden,errors);
+  assert.equal(guide(0),'conflict');
+  assert.equal(guide(23),'conflict');
+  assert.equal(guide(1),'hidden');
+  assert.equal(guide(4),'visible');
+  assert.equal(guide(23,false),'hidden');
+  assert.equal(edit.guideState({id:0,enabled:true},hidden,[]),'hidden');
+});
+
+test('draft ownership shows the smaller full arm instead of recolouring it as waist-above',()=>{
+  const upper=new Uint8Array([1,1,1,1,0]);
+  const arm=new Uint8Array([1,1,0,0,0]);
+  const head=new Uint8Array([0,0,0,1,0]);
+  const layers=[{mask:arm,id:1},{mask:head,id:2},{mask:upper,id:6}];
+  const painted=new Uint8Array(5);
+  for(const layer of edit.coverageOrder(layers)) layer.mask.forEach((v,i)=>{if(v) painted[i]=layer.id;});
+  assert.deepEqual([...painted],[1,1,6,2,0]);
+});
+
+test('unassigned seam errors highlight only a submitted draft and disappear after undo',()=>{
+  const error={cutIds:[]};
+  assert.equal(edit.draftConflict(error,true,true),true);
+  assert.equal(edit.draftConflict({cutIds:[0]},true,true),false);
+  assert.equal(edit.draftConflict(error,false,true),false);
+  assert.equal(edit.draftConflict(error,true,false),false);
+  assert.equal(edit.draftConflict(null,true,true),false);
+});

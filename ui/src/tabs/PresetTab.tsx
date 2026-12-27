@@ -1,5 +1,5 @@
 import React, { useEffect, useRef, useState } from "react";
-import { CheckCircle2, AlertTriangle, Download, HardDriveDownload } from "lucide-react";
+import { CheckCircle2, AlertTriangle, CircleCheck, Download, HardDriveDownload } from "lucide-react";
 import type {
   CatalogItemDto,
   GeneratedPresetBundle,
@@ -93,20 +93,21 @@ export const PresetTab: React.FC<PresetTabProps> = ({
   const issues = bundle
     ? [
         ...bundle.validation.errors.map((m) => ({ tone: "err" as const, m })),
-        ...bundle.validation.warnings.map((m) => ({ tone: "warn" as const, m })),
-        ...bundle.warnings.map((m) => ({ tone: "warn" as const, m })),
+        ...[...new Set([...bundle.validation.warnings, ...(bundle.notices ? [] : bundle.warnings)])].map((m) => ({ tone: "warn" as const, m })),
       ]
     : [];
 
+  const blocked = busy || !!bundleError || !bundle?.validation.valid || nameDraft !== externalName;
+  const notices = [...new Map((bundle?.notices ?? []).map(n => [n.code, n])).values()];
   return (
     <div className="space-y-5">
       {/* Preset name input */}
       <div className="space-y-1.5">
-        <label className="text-xs font-medium block" style={{ color: "var(--studio-ink-secondary)" }}>
+        <label htmlFor="preset-name" className="text-xs font-medium block" style={{ color: "var(--studio-ink-secondary)" }}>
           {t.name}
         </label>
         <input
-          type="text"
+          id="preset-name" type="text"
           value={nameDraft}
           onChange={(e) => {
             const v = e.target.value;
@@ -127,11 +128,11 @@ export const PresetTab: React.FC<PresetTabProps> = ({
 
       {/* Filament selector */}
       <div className="space-y-1.5">
-        <label className="text-xs font-medium block" style={{ color: "var(--studio-ink-secondary)" }}>
+        <label htmlFor="preset-material" className="text-xs font-medium block" style={{ color: "var(--studio-ink-secondary)" }}>
           {t.material}
         </label>
         <select
-          value={req.material}
+          id="preset-material" value={req.material}
           onChange={(e) => onUpdateReq({ material: e.target.value as Material })}
           className="w-full px-3 py-2 rounded-lg border text-[13px] font-medium cursor-pointer"
           style={{
@@ -307,24 +308,41 @@ export const PresetTab: React.FC<PresetTabProps> = ({
         </div>
       )}
 
+      {(['auto','action'] as const).map(kind => {
+        const lines = notices.filter(n => n.kind === kind);
+        if (!lines.length) return null;
+        const automatic = kind === 'auto';
+        const Icon = automatic ? CircleCheck : AlertTriangle;
+        return <section key={kind} aria-label={automatic ? t.autoSettings : t.actionChecks} className="border-t pt-3 space-y-2" style={{borderColor:'var(--studio-border)'}}>
+          <h3 className="font-semibold text-sm">{automatic ? t.autoSettings : t.actionChecks}</h3>
+          <ul className="space-y-2 text-xs leading-relaxed" style={{color:'var(--studio-ink-secondary)'}}>
+            {lines.map(n => <li key={n.code} className="flex gap-2">
+              <Icon aria-hidden className="size-3.5 mt-0.5 shrink-0" style={{color:automatic ? 'var(--studio-ok)' : 'var(--studio-warn)'}}/>
+              <span>{n[lang]}</span>
+            </li>)}
+          </ul>
+        </section>;
+      })}
+
       {/* Install & Export Actions */}
       <div className="space-y-2.5 pt-1 border-t" style={{ borderColor: "var(--studio-border)" }}>
         <ToggleSwitch
           checked={includeFilament}
           onChange={setIncludeFilament}
           label={t.installWithFil}
+          sublabel={includeFilament ? t.exportHint : undefined}
         />
         <div className="grid grid-cols-3 gap-2">
           <StudioButton
             variant="primary"
             className="col-span-2"
-            disabled={busy || !bundle || !crealityInstalled}
+            disabled={blocked || !crealityInstalled}
             onClick={() => onInstall(includeFilament)}
           >
             <HardDriveDownload className="w-4 h-4" />
             {t.installBtn}
           </StudioButton>
-          <StudioButton variant="secondary" disabled={busy || !bundle} onClick={onExport}>
+          <StudioButton variant="secondary" disabled={blocked} onClick={onExport}>
             <Download className="w-4 h-4" />
             {t.exportBtn}
           </StudioButton>

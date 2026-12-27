@@ -19,6 +19,8 @@ use std::sync::Mutex;
 use tauri::{ipc::Response, State};
 
 mod geometry;
+mod layout;
+use layout::{analyze_output, finish_analysis, AnalysisTarget, SplitAnalysisDto};
 #[cfg(test)]
 mod surface_tests;
 use geometry::{check_destination, cut_items, prepare_multi, preview_packet, GeometryState, SplitOutput, BED};
@@ -207,6 +209,10 @@ pub struct JointSiteDto {
 
 #[derive(Debug, Clone, Serialize)]
 pub struct SplitReportDto {
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub socket_part: Option<usize>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub peg_part: Option<usize>,
     pub plane_origin: [f32; 3],
     pub plane_normal: [f32; 3],
     pub cap_area_mm2: f32,
@@ -653,6 +659,8 @@ fn discover_sample_files() -> Vec<SampleFileDto> {
 
 fn split_report_to_dto(r: &SplitReport) -> SplitReportDto {
     SplitReportDto {
+        socket_part: None,
+        peg_part: None,
         plane_origin: [r.plane_origin.x, r.plane_origin.y, r.plane_origin.z],
         plane_normal: [r.plane_normal.x, r.plane_normal.y, r.plane_normal.z],
         cap_area_mm2: r.cap_area_mm2,
@@ -839,19 +847,37 @@ async fn load_geometry(
 }
 
 #[tauri::command]
+async fn analyze_split_cmd(
+    target: AnalysisTarget,
+    req: PresetRequest,
+    power: PowerSettings,
+    smooth: bool,
+    state: State<'_, Mutex<AppState>>,
+) -> Result<SplitAnalysisDto, String> {
+    let output = state.lock().map_err(|_| "State lock poisoned")?.geometry.begin_analysis(target)?;
+    let request = req.clone();
+    let data = tauri::async_runtime::spawn_blocking(move || analyze_output(&output, &request, smooth))
+        .await.map_err(|e| format!("Analysis task error: {e}"))??;
+    let mut st = state.lock().map_err(|_| "State lock poisoned")?;
+    finish_analysis(&mut st, target, &req, &power, data)
+}
+
+#[tauri::command]
 fn generate_preset_cmd(
+    target: Option<AnalysisTarget>,
     req: PresetRequest,
     power: PowerSettings,
     state: State<'_, Mutex<AppState>>,
 ) -> Result<(GeneratedPresetBundle, CostBreakdown), String> {
     let st = state.lock().map_err(|_| "State lock poisoned")?;
-    let bundle = generate_process_preset(&req, st.analysis.as_ref(), &st.env)?;
-    let cost = compute_current_cost(&st, &req, &power, None);
+    let bundle = st.preset_for(&req, target)?;
+    let cost = st.preset_cost(&req, &power, None, &bundle, target)?;
     Ok((bundle, cost))
 }
 
 #[tauri::command]
 fn export_preset_cmd(
+    target: Option<AnalysisTarget>,
     req: PresetRequest,
     next_to_file: bool,
     custom_path: Option<String>,
@@ -859,9 +885,10 @@ fn export_preset_cmd(
     state: State<'_, Mutex<AppState>>,
 ) -> Result<ActionOutcomeDto, String> {
     let st = state.lock().map_err(|_| "State lock poisoned")?;
-    let bundle = generate_process_preset(&req, st.analysis.as_ref(), &st.env)?;
+    let bundle = st.preset_for(&req, target)?;
     let out_path = if let Some(p) = custom_path {
         let dest = PathBuf::from(p);
+        check_destination(st.current_file.as_deref(), &dest)?;
         export_preset_json(&bundle.preset, &dest, overwrite)?;
         dest
     } else if next_to_file {
@@ -883,6 +910,7 @@ fn export_preset_cmd(
 
 #[tauri::command]
 fn install_preset_cmd(
+    target: Option<AnalysisTarget>,
     req: PresetRequest,
     include_filament: bool,
     overwrite: bool,
@@ -892,7 +920,7 @@ fn install_preset_cmd(
     if !st.env.installed {
         return Err("Không tìm thấy Creality Print 7.3 trên máy này.".to_string());
     }
-    let bundle = generate_process_preset(&req, st.analysis.as_ref(), &st.env)?;
+    let bundle = st.preset_for(&req, target)?;
     let proc_rep = install_process_preset(&bundle.preset, &st.env, overwrite)?;
     let mut paths: Vec<String> = proc_rep
         .written_json_paths
@@ -944,7 +972,8 @@ async fn split_model_cmd(
         st.parts.clone()
     };
 
-    let (split_out, report_dto, preview_parts) =
+    let arranged = params.arrange_plate;
+    let (split_out, report_dto, preview_parts, joints) =
         tauri::async_runtime::spawn_blocking(move || -> Result<_, String> {
             let mut bmin = Vec3::splat(f32::INFINITY);
             let mut bmax = Vec3::splat(f32::NEG_INFINITY);
@@ -982,14 +1011,14 @@ async fn split_model_cmd(
                 .ok_or("Không tạo được báo cáo cắt khớp.")?;
             let report_dto = split_report_to_dto(first_rep);
             let preview_parts = build_preview_parts(&out_parts);
-            Ok((out_parts, report_dto, preview_parts))
+            Ok((out_parts, report_dto, preview_parts, geometry::JointSummary::from_reports(&reports)))
         })
         .await
         .map_err(|e| format!("Split task error: {e}"))??;
 
     let part_count = split_out.len();
     let mut st = state.lock().map_err(|_| "State lock poisoned")?;
-    st.geometry.publish(model_id, request_id, SplitOutput { parts: split_out, colors: None, surface: false })?;
+    st.geometry.publish(model_id, request_id, SplitOutput { parts: split_out, colors: None, surface: false, arranged, joints })?;
 
     Ok(SplitResponseDto {
         result_id: request_id,
@@ -1038,9 +1067,9 @@ fn stroke_to_cut_cmd(
     let pts: Vec<Vec3> = points.into_iter().map(Vec3::from).collect();
     if surface {
         if closed_contour != Some(true) {
-            return Err("Bấm điểm đầu để khép kín đường tách.".into());
+            return Err("seam::loop:Open seam".into());
         }
-        let seam = surface_seam_from_points(&st.parts, &pts)?;
+        let seam = surface_seam_from_points(&st.parts, &pts).map_err(|e| format!("seam::loop:{e}"))?;
         return Ok(CutSpecDto::from(&seam));
     }
     let nrm: Vec<Vec3> = normals.into_iter().map(Vec3::from).collect();
@@ -1122,6 +1151,7 @@ async fn split_by_color_cmd(
         st.geometry.start_split(model_id, request_id)?;
         st.colored_model.clone().ok_or("Chưa có mô hình nào để tách màu.")?
     };
+    let arranged = params.arrange_plate;
     let res = tauri::async_runtime::spawn_blocking(move || {
         let p = ColorSplitParams {
             joint: joint_from_str(&params.joint),
@@ -1152,7 +1182,8 @@ async fn split_by_color_cmd(
     let colors = res.parts.iter().map(|p| (p.color_id, p.color_hex.clone())).collect();
     let parts = res.parts.into_iter().map(|p| p.part).collect();
     let mut st = state.lock().map_err(|_| "State lock poisoned")?;
-    st.geometry.publish(model_id, request_id, SplitOutput { parts, colors: Some(colors), surface: false })?;
+    let joints = geometry::JointSummary::from_reports(&res.reports);
+    st.geometry.publish(model_id, request_id, SplitOutput { parts, colors: Some(colors), surface: false, arranged, joints })?;
     Ok(result)
 }
 
@@ -1220,7 +1251,7 @@ mod tests {
         g.finish_load(1).unwrap();
         g.start_split(1, 2).unwrap();
         g.start_split(1, 3).unwrap();
-        let output = || SplitOutput { parts: vec![PartMesh { name: "part".into(), mesh: Mesh::default() }], colors: None, surface: true };
+        let output = || SplitOutput { parts: vec![PartMesh { name: "part".into(), mesh: Mesh::default() }], colors: None, surface: true, arranged: false, joints: Default::default() };
         g.publish(1, 3, output()).unwrap();
         assert!(g.publish(1, 2, output()).is_err());
         assert!(g.for_export(2).is_err());
@@ -1372,23 +1403,30 @@ fn export_split_cmd(
 
 #[tauri::command]
 fn compute_cost_cmd(
+    target: Option<AnalysisTarget>,
     req: PresetRequest,
     power: PowerSettings,
     price_override: Option<f64>,
     state: State<'_, Mutex<AppState>>,
 ) -> Result<CostBreakdown, String> {
     let st = state.lock().map_err(|_| "State lock poisoned")?;
+    if target.is_some() {
+        let bundle = st.preset_for(&req, target)?;
+        return st.preset_cost(&req, &power, price_override, &bundle, target);
+    }
     Ok(compute_current_cost(&st, &req, &power, price_override))
 }
 
 #[tauri::command]
 async fn run_slicer_cmd(
+    model_id: u64,
     req: PresetRequest,
     power: PowerSettings,
     state: State<'_, Mutex<AppState>>,
 ) -> Result<(SlicerMetricsDto, CostBreakdown), String> {
     let (file, slicer, bundle) = {
         let st = state.lock().map_err(|_| "State lock poisoned")?;
+        st.geometry.check_model(model_id)?;
         let file = st
             .current_file
             .clone()
@@ -1405,6 +1443,7 @@ async fn run_slicer_cmd(
             .await
             .map_err(|e| format!("Slicer task error: {e}"))??;
     let mut st = state.lock().map_err(|_| "State lock poisoned")?;
+    st.geometry.check_model(model_id)?;
     let dto = SlicerMetricsDto::from(&metrics);
     st.slicer_metrics = Some(metrics);
     let cost = compute_current_cost(&st, &req, &power, None);
@@ -1636,6 +1675,7 @@ pub fn run() {
             get_environment,
             get_initial_file,
             load_model,
+            analyze_split_cmd,
             generate_preset_cmd,
             export_preset_cmd,
             install_preset_cmd,

@@ -1,14 +1,54 @@
 use super::{
-    arrange_surface_parts, build_multi_preview_parts, split_report_to_dto, ContourCut, CutSpec,
-    CutSpecDto, MultiCutItem, MultiSplitResponseDto, MultiSplitResult, PartMesh, PreviewPartDto,
-    SurfaceSeam, Vec3,
+    arrange_surface_parts, build_multi_preview_parts, split_report_to_dto, AnalysisReport,
+    AnalysisTarget, ContourCut, CutSpec, CutSpecDto, MultiCutItem, MultiSplitResponseDto,
+    MultiSplitResult, PartMesh, PresetRequest, PreviewPartDto, SplitReport, SurfaceSeam, Vec3,
 };
 use serde::Serialize;
-use std::{borrow::Cow, path::Path};
+use std::{borrow::Cow, path::Path, sync::Arc};
 
 const STALE: &str = "Mô hình hoặc thiết lập đã thay đổi. Vui lòng thử lại.";
 
+#[derive(Default, Clone, Copy)]
+pub(super) struct JointSummary {
+    pub count: usize,
+    pub wall: Option<f32>,
+    pub diameter: Option<f32>,
+    pub engagement: Option<f32>,
+}
+
+impl JointSummary {
+    pub fn from_reports(reports: &[SplitReport]) -> Self {
+        let mut summary = Self::default();
+        for r in reports.iter().filter(|r| !r.joints.is_empty()) {
+            summary.count += r.joints.len();
+            summary.wall = Some(
+                summary
+                    .wall
+                    .unwrap_or(f32::INFINITY)
+                    .min(r.min_measured_wall_mm),
+            );
+            summary.engagement = Some(
+                summary
+                    .engagement
+                    .unwrap_or(f32::INFINITY)
+                    .min(r.interlock_depth_mm),
+            );
+            for j in &r.joints {
+                summary.diameter = Some(
+                    summary
+                        .diameter
+                        .unwrap_or(f32::INFINITY)
+                        .min(2. * j.radius_mm),
+                );
+            }
+        }
+        summary
+    }
+}
+
 pub(super) struct SplitOutput {
+    pub arranged: bool,
+    pub joints: JointSummary,
     pub parts: Vec<PartMesh>,
     pub colors: Option<Vec<(u16, String)>>,
     pub surface: bool,
@@ -21,7 +61,9 @@ pub(super) struct GeometryState {
     revision: u64,
     load_id: u64,
     model_id: u64,
-    output: Option<SplitOutput>,
+    output: Option<Arc<SplitOutput>>,
+    analysis_id: u64,
+    layout: Option<(PresetRequest, AnalysisReport)>,
 }
 
 impl GeometryState {
@@ -31,6 +73,8 @@ impl GeometryState {
         }
         self.revision = request_id;
         self.output = None;
+        self.layout = None;
+        self.analysis_id = 0;
         Ok(())
     }
 
@@ -77,11 +121,52 @@ impl GeometryState {
         if request_id != self.revision {
             return Err(STALE.into());
         }
-        self.output = Some(output);
+        self.output = Some(Arc::new(output));
         Ok(())
     }
 
-    pub fn for_export(&self, result_id: u64) -> Result<&SplitOutput, String> {
+    pub fn begin_analysis(&mut self, target: AnalysisTarget) -> Result<Arc<SplitOutput>, String> {
+        if target.analysis_id <= self.analysis_id {
+            return Err(STALE.into());
+        }
+        let parts = Arc::clone(self.for_export(target.result_id)?);
+        self.analysis_id = target.analysis_id;
+        self.layout = None;
+        Ok(parts)
+    }
+
+    pub fn finish_analysis(
+        &mut self,
+        target: AnalysisTarget,
+        req: &PresetRequest,
+        analysis: &AnalysisReport,
+    ) -> Result<(), String> {
+        self.for_export(target.result_id)?;
+        if self.analysis_id != target.analysis_id {
+            return Err(STALE.into());
+        }
+        self.layout = Some((req.clone(), analysis.clone()));
+        Ok(())
+    }
+
+    pub fn layout_for(
+        &self,
+        target: AnalysisTarget,
+        req: &PresetRequest,
+    ) -> Result<(&AnalysisReport, &SplitOutput), String> {
+        let output = self.for_export(target.result_id)?;
+        let (basis, analysis) = self.layout.as_ref().ok_or(STALE)?;
+        if self.analysis_id != target.analysis_id
+            || req.nozzle != basis.nozzle
+            || req.material != basis.material
+            || req.archetype_override != basis.archetype_override
+        {
+            return Err(STALE.into());
+        }
+        Ok((analysis, output))
+    }
+
+    pub fn for_export(&self, result_id: u64) -> Result<&Arc<SplitOutput>, String> {
         if result_id != self.revision {
             return Err(STALE.into());
         }
@@ -162,8 +247,13 @@ pub(super) fn cut_items(mut cuts: Vec<CutSpecDto>) -> Result<(bool, Vec<MultiCut
                 || c.chamfer < 0.
             {
                 return Err(format!(
-                    "{}: kiểm tra vòng kín, kiểu chốt và kích thước khớp.",
-                    c.label
+                    "seam:{}:{}:Invalid surface settings",
+                    c.id,
+                    if !c.closed_contour || !(4..=128).contains(&points.len()) {
+                        "loop"
+                    } else {
+                        "joint"
+                    }
                 ));
             }
             items.push(MultiCutItem::Seam(SurfaceSeam {
@@ -206,19 +296,45 @@ pub(super) fn prepare_multi(
     arrange_plate: bool,
     result_id: u64,
 ) -> Result<(MultiSplitResponseDto, SplitOutput), String> {
+    let mut reports: Vec<_> = result.reports.iter().map(split_report_to_dto).collect();
     if surface {
-        let mut order = result.assembly_order.clone();
-        order.sort_unstable();
+        // In a rooted assembly tree each next part must have exactly one
+        // joint to an already seated part. Either side may own the peg.
+        let mut seated = vec![false; result.parts.len()];
+        let valid_order = !seated.is_empty() && {
+            seated[0] = true;
+            result.assembly_order.iter().all(|&i| {
+                if i >= seated.len() || seated[i] {
+                    return false;
+                }
+                let contacts = result
+                    .joint_pairs
+                    .iter()
+                    .filter(|pair| {
+                        (pair.peg_part == i && seated.get(pair.socket_part) == Some(&true))
+                            || (pair.socket_part == i && seated.get(pair.peg_part) == Some(&true))
+                    })
+                    .count();
+                seated[i] = true;
+                contacts == 1
+            })
+        };
         if !result.all_watertight
             || result.reports.is_empty()
             || result.parts.len() != result.reports.len() + 1
-            || !order.into_iter().eq(1..result.parts.len())
+            || result.joint_pairs.len() != reports.len()
+            || result.assembly_order.len() != reports.len()
+            || !valid_order
             || result
                 .reports
                 .iter()
                 .any(|r| !r.min_wall_ok || r.joints.len() != 1)
         {
             return Err("Không thể xác nhận đủ cặp chốt và lỗ lắp.".into());
+        }
+        for (report, pair) in reports.iter_mut().zip(&result.joint_pairs) {
+            report.socket_part = Some(pair.socket_part);
+            report.peg_part = Some(pair.peg_part);
         }
     }
     // The inspector and viewport use the source frame, including for arranged exports.
@@ -232,13 +348,15 @@ pub(super) fn prepare_multi(
         part_count: result.parts.len(),
         all_watertight: result.all_watertight,
         warnings: result.warnings,
-        reports: result.reports.iter().map(split_report_to_dto).collect(),
+        reports,
         preview_parts,
     };
     let parts = result.parts.into_iter().map(|p| p.part).collect();
     Ok((
         dto,
         SplitOutput {
+            arranged: arrange_plate,
+            joints: JointSummary::from_reports(&result.reports),
             parts,
             colors: None,
             surface,

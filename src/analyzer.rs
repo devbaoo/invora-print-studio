@@ -215,6 +215,9 @@ pub struct AnalysisReport {
     pub volume_cm3: f64,
     pub footprint_area_mm2: f64,
     pub bed_contact_mm2: f64,
+    /// Estimated downward surface area near the bed, in export object order.
+    #[serde(default)]
+    pub bed_contact_by_body_mm2: Vec<f64>,
     pub bed_contact_ratio: f64,
     pub height_to_contact_ratio: f64,
     pub flat_top_zmax_mm2: f64,
@@ -646,10 +649,7 @@ fn parse_triangles_fast(
         }
     }
 
-    let step = match target_sample {
-        Some(n) if n > 0 && exact_tris > n.saturating_mul(14) / 10 => (exact_tris / n).max(1),
-        _ => 1,
-    };
+    let step = sample_step(exact_tris, target_sample);
 
     let mut tris = Vec::with_capacity((exact_tris / step) + 16);
     let mut seen: usize = 0;
@@ -2597,7 +2597,7 @@ fn build_recommendations(
     }
     if needs_sup && mat.contains("PLA") {
         warnings.push(
-            "Easy-peel support filament-tab check: Creality CR-PLA defaults support_material_interface_fan_speed=-1 (80%); override to 100% in Filament Cooling for clean snap-off."
+            "Check the selected PLA filament's support interface cooling in the slicer. The process preset does not set or read the filament fan."
                 .to_string(),
         );
     }
@@ -2719,6 +2719,58 @@ pub fn read_3mf_colored_meshes(path: &Path) -> Result<RawColored3mfModel, String
     Ok(RawColored3mfModel { palette, bodies })
 }
 
+const ANALYSIS_SAMPLE: usize = 60_000;
+
+fn sample_step(count: usize, target: Option<usize>) -> usize {
+    target.and_then(|n| count.checked_div(n)).unwrap_or(1).max(1)
+}
+
+/// Analyze the actual export coordinates without creating a temporary 3MF.
+/// Match write_3mf's one plain, named object per part and the file reader's stride.
+pub fn analyze_parts(
+    parts: &[crate::mesh::PartMesh],
+    material: &str,
+    nozzle: f64,
+    hint_archetype: Option<Archetype>,
+) -> Result<AnalysisReport, String> {
+    let start = Instant::now();
+    let mut instances = Vec::with_capacity(parts.len());
+    for (i, part) in parts.iter().enumerate() {
+        let m = &part.mesh;
+        if m.v.is_empty() || m.t.is_empty() || m.v.iter().any(|p| !p.is_finite())
+            || m.t.iter().flatten().any(|&index| index as usize >= m.v.len())
+        {
+            return Err(format!("Invalid geometry in export part {}", i + 1));
+        }
+        let step = sample_step(m.t.len(), Some(ANALYSIS_SAMPLE));
+        let id = (i + 1).to_string();
+        instances.push(BodyInstance {
+            build_object_id: id.clone(),
+            object_id: id,
+            name: part.name.clone(),
+            extruder: None,
+            vx: m.v.iter().map(|p| f64::from(p.x)).collect(),
+            vy: m.v.iter().map(|p| f64::from(p.y)).collect(),
+            vz: m.v.iter().map(|p| f64::from(p.z)).collect(),
+            tris: m.t.iter().step_by(step).map(|&[a,b,c]| (a as usize,b as usize,c as usize)).collect(),
+            exact_tris: m.t.len(),
+            step,
+            flip_winding: false,
+            has_paint_color: false,
+            paint_colors: HashSet::new(),
+            tri_colors: Vec::new(),
+            default_color: 1,
+        });
+    }
+    let loaded = Loaded3mf {
+        schema_format: "standard".into(),
+        instances,
+        has_model_settings: true,
+        palette: Vec::new(),
+    };
+    analyze_loaded(loaded, Path::new("Split layout.3mf"), material, nozzle, hint_archetype, start)
+}
+
 /// Analyze a `.3mf` file and return complete geometry, overhang, thin-feature, color, archetype, and slicing metrics.
 pub fn analyze_3mf(
     path: &Path,
@@ -2731,7 +2783,18 @@ pub fn analyze_3mf(
         return Err(format!("3MF file not found: {}", path.display()));
     }
 
-    let loaded = load_3mf_instances(path, Some(60_000))?;
+    let loaded = load_3mf_instances(path, Some(ANALYSIS_SAMPLE))?;
+    analyze_loaded(loaded, path, material, nozzle, hint_archetype, t0)
+}
+
+fn analyze_loaded(
+    loaded: Loaded3mf,
+    path: &Path,
+    material: &str,
+    nozzle: f64,
+    hint_archetype: Option<Archetype>,
+    t0: Instant,
+) -> Result<AnalysisReport, String> {
     let instances = loaded.instances;
     if instances.is_empty() {
         return Err(format!(
@@ -2803,6 +2866,7 @@ pub fn analyze_3mf(
     // Pass 1: volume, bed contact, flat top, curved top, and 2.5D grid rasterization
     let mut total_vol_mm3 = 0.0f64;
     let mut bed_contact_mm2 = 0.0f64;
+    let mut bed_contact_by_body_mm2 = vec![0.0; body_count];
     let mut flat_top_zmax_mm2 = 0.0f64;
     let mut flat_top_total_mm2 = 0.0f64;
     let mut upper_curved_up_mm2 = 0.0f64;
@@ -2895,6 +2959,7 @@ pub fn analyze_3mf(
             if nz <= -std::f64::consts::FRAC_1_SQRT_2 {
                 if cz_rel <= z_bed_thresh {
                     bed_contact_mm2 += area;
+                    bed_contact_by_body_mm2[b_idx] += area;
                 } else {
                     let ov_deg = (-nz).min(1.0).asin().to_degrees();
                     let cx_t = (x0 + x1 + x2) * (1.0 / 3.0);
@@ -3256,6 +3321,7 @@ pub fn analyze_3mf(
         volume_cm3: round_dec(volume_cm3, 3),
         footprint_area_mm2: round_dec(footprint_area_mm2, 2),
         bed_contact_mm2: round_dec(bed_contact_mm2, 2),
+        bed_contact_by_body_mm2: bed_contact_by_body_mm2.into_iter().map(|a| round_dec(a, 2)).collect(),
         bed_contact_ratio: round_dec(bed_contact_ratio, 4),
         height_to_contact_ratio: round_dec(height_to_contact_ratio, 3),
         flat_top_zmax_mm2: round_dec(flat_top_zmax_mm2, 2),

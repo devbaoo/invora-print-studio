@@ -1,8 +1,11 @@
 import React, { useEffect, useRef, useState } from "react";
 import * as THREE from "three";
 import { Grid3x3, Layers, Maximize2, Home, Plus, Minus, RotateCcw, Check, X, Crosshair } from "lucide-react";
-import { navigationMode, zoomAt, orbitAt, panBy, frame } from "../lib/studioCamera.ts";
-import { canSubmitSeam, changeKnot, createDraftHistory, draftSurface, knotRadiusPx, endsDrag, jointPair, surfacePicker, toCad, toScene, type Offset } from "../lib/studioGeometry.ts";
+import { navigationMode, zoomAt, orbitAt, panBy, frame, frameExploded, frameJoint } from "../lib/studioCamera.ts";
+import {
+  canSubmitSeam, changeKnot, coverageOrder, createDraftHistory, draftConflict, draftSurface, endsDrag,
+  explodeOffset, guideState, jointPair, knotRadiusPx, surfacePicker, toCad, toScene, visibleJoint, type Offset,
+} from "../lib/studioGeometry.ts";
 import { seamName, partName } from "../lib/splitCopy";
 import type { SplitReportDto } from "../lib/types";
 import type { BrushAction } from "../lib/shortcuts.ts";
@@ -58,7 +61,9 @@ interface Viewport3DProps {
   splitActive?: boolean;
   resultIsSurface?: boolean;
   pointMoveReq?: { seq:number; deltaMm:number } | null;
-  jointFocusReq?: { seq:number; partIndex:number } | null;
+  jointFocusReq?: { seq:number; reportIndex:number } | null;
+  splitError?: { message:string; cutIds:number[] } | null;
+  onClearSplitError?: () => void;
   reports?: SplitReportDto[];
   onUpdateCut?: (id: number, patch: Partial<CutSpecDto>) => void;
   onBrushTooShort?: () => void;
@@ -130,10 +135,11 @@ function buildStrokeTube(
   color: number,
   opacity: number,
   closed = false,
+  radius = 0.4,
 ): THREE.Mesh | null {
   if (pts.length < 2) return null;
   const curve = new THREE.CatmullRomCurve3(pts, closed);
-  const geo = new THREE.TubeGeometry(curve, Math.min(pts.length * 6, 900), 0.40, 6, closed);
+  const geo = new THREE.TubeGeometry(curve, Math.min(pts.length * 6, 900), radius, 6, closed);
   const mesh = new THREE.Mesh(
     geo,
     new THREE.MeshBasicMaterial({ color, depthTest: true, transparent: true, opacity, toneMapped: false }),
@@ -173,7 +179,7 @@ export const Viewport3D: React.FC<Viewport3DProps> = ({
   isolatedPart = null, onIsolatePart, selectedPartId = null, selectedPointIndex = null,
   onSelectPart, onSelectPoint, onPointDragMm, showJoints = false, splitActive = true,
   hiddenPartIds = EMPTY_IDS, hiddenCutIds = EMPTY_IDS, reports = EMPTY_REPORTS,
-  pointMoveReq, jointFocusReq, resultIsSurface = false,
+  pointMoveReq, jointFocusReq, splitError, onClearSplitError, resultIsSurface = false,
   children,
 }) => {
   const activeParts = showSplit && splitParts && splitParts.length > 0 ? splitParts : parts;
@@ -230,14 +236,20 @@ export const Viewport3D: React.FC<Viewport3DProps> = ({
   const drawing = !showSplit && (tool === 'brush' || tool === 'seam');
   const vi = lang === 'vi';
   const t = COPY[lang].viewport;
+  const conflicts = splitError?.cutIds ?? EMPTY_IDS;
+  const rejectedDraft = draftConflict(splitError, tool==='seam', closed);
+  const conflictColor = theme==='dark' ? 0xff454b : 0xc11223;
   const visibleCuts = React.useMemo(() => !splitActive || showSplit ? [] : cutSpecs
-    .filter(c=>c.enabled && !hiddenCutIds.includes(c.id))
-    .map(c=>temp?.id===c.id?temp:c),[cutSpecs,temp,showSplit,splitActive,hiddenCutIds]);
+    .filter(c=>guideState(c,hiddenCutIds,conflicts)!=='hidden')
+    .map(c=>temp?.id===c.id?temp:c),[cutSpecs,temp,showSplit,splitActive,hiddenCutIds,conflicts]);
+  const rejected = visibleCuts.filter(c=>conflicts.includes(c.id));
   const selected = visibleCuts.find(c=>c.id===selectedCutId);
   const seam = selected?.stroke_kind==='seam' ? selected : undefined;
-  const activeIndex = selectedPartId != null && selectedPartId > 0 ? selectedPartId : 1;
-  const mating = showSplit && resultIsSurface && showJoints && isolatedPart == null &&
-    !hiddenPartIds.includes(0) && !hiddenPartIds.includes(activeIndex) ? reports[activeIndex-1]?.joints[0] : undefined;
+  const activeReport = showSplit && resultIsSurface && showJoints && isolatedPart == null
+    ? visibleJoint(reports, activeParts.map(p=>p.part_index).filter(id=>!hiddenPartIds.includes(id)),
+        selectedPartId, jointFocusReq?.reportIndex ?? null)
+    : undefined;
+  const mating = activeReport?.joints[0];
   const offset = () => modelGroupRef.current!.userData as Offset;
   const meshFor = (id:number) => partMeshesRef.current.find(p=>p.mesh.userData.id===id)?.mesh;
   const hitOnModel = (ray:THREE.Ray) => {
@@ -283,7 +295,8 @@ export const Viewport3D: React.FC<Viewport3DProps> = ({
     if (lg) {
       disposeGroup(lg);
       if (drawing) for (const s of segs) {
-        const tube=buildStrokeTube(s.three,orange,1,closedRef.current);
+        const failed = rejectedDraft && closedRef.current;
+        const tube=buildStrokeTube(s.three,failed ? conflictColor : orange,1,closedRef.current,failed ? .95 : .4);
         if (tube) lg.add(tube);
         if (tool==='seam') s.three.forEach((pt,i)=>lg.add(knotMesh(pt,i,i===0)));
       }
@@ -304,6 +317,7 @@ export const Viewport3D: React.FC<Viewport3DProps> = ({
   };
 
   const clearDraft = () => {
+    if (rejectedDraft) onClearSplitError?.();
     closedRef.current=false;
     setClosed(false);
     setWarning('');
@@ -314,6 +328,7 @@ export const Viewport3D: React.FC<Viewport3DProps> = ({
 
   const restoreDraft = (entry:{paths:DraftSeg[];closed:boolean}|null) => {
     if (!entry) return;
+    if (rejectedDraft) onClearSplitError?.();
     draftStrokesRef.current=entry.paths;
     closedRef.current=entry.closed;
     setClosed(entry.closed);
@@ -351,7 +366,7 @@ export const Viewport3D: React.FC<Viewport3DProps> = ({
   };
   const current = { menu,tool, showSplit, selected, seam, visibleCuts, selectedPointIndex, drawing, splitActive,
     onSelectCut,onSelectPart,onSelectPoint,onPointDragMm,onUpdateCut,onPickCutPoint,brushMode,vi,fitView,shownBox,
-    hitOnModel,refreshDraft,storeDraft,confirmDraft,clearDraft,undoDraft,redoDraft,mating,activeIndex,reports,
+    hitOnModel,refreshDraft,storeDraft,confirmDraft,clearDraft,undoDraft,redoDraft,mating,activeReport,
     selectedPartId, resultIsSurface, showJoints, isolatedPart };
   const live = useRef(current);
   live.current = current;
@@ -578,16 +593,16 @@ export const Viewport3D: React.FC<Viewport3DProps> = ({
         const back=target.clone().sub(camera.position);
         back.y*=-1;
         inset(insetRef.current,state.shownBox(true),back);
-      } else if (state.mating) {
-        const peg=meshFor(state.activeIndex), socket=meshFor(0);
-        const report=state.reports[state.activeIndex-1];
-        if (peg && socket && report) {
+      } else if (state.mating && state.activeReport) {
+        const report=state.activeReport;
+        const peg=meshFor(report.peg_part), socket=meshFor(report.socket_part);
+        if (peg?.visible && socket?.visible) {
           const pair=jointPair(state.mating.center,offset(),socket.position,peg.position);
           const normal=axis(report.plane_normal);
           const size=Math.max(8,state.mating.radius_mm*3.4);
           const span=new THREE.Vector3(size,size,size);
-          inset(insetRef.current,new THREE.Box3().setFromCenterAndSize(pair.socket,span),normal,0);
-          inset(inset2Ref.current,new THREE.Box3().setFromCenterAndSize(pair.peg,span),normal.negate(),state.activeIndex);
+          inset(insetRef.current,new THREE.Box3().setFromCenterAndSize(pair.socket,span),normal,report.socket_part);
+          inset(inset2Ref.current,new THREE.Box3().setFromCenterAndSize(pair.peg,span),normal.negate(),report.peg_part);
         }
       } else if (state.showSplit && state.selectedPartId!=null) {
         const mesh=meshFor(state.selectedPartId);
@@ -762,8 +777,10 @@ export const Viewport3D: React.FC<Viewport3DProps> = ({
       if (!part || !(mesh.material instanceof THREE.MeshStandardMaterial)) continue;
       const mat=mesh.material;
       const palette=theme==='dark'?PART_COLORS_DARK:PART_COLORS_LIGHT;
-      const paletteByPart=[0xc2c2cb,0xffb847,0x72bebe,0x72bebe,0x759acd,0x759acd];
-      if (showSplit && resultIsSurface) mat.color.set(paletteByPart[id] ?? palette[id%palette.length]);
+      // Part IDs describe ownership, not anatomy; a belt can be cut first or last.
+      const surfaceColor = part.name==='Head' ? 0xffb847 : part.name.endsWith(' arm') ? 0x72bebe :
+        part.name.endsWith(' leg') ? 0x759acd : part.name==='Upper torso' ? 0xd5ad91 : 0xc2c2cb;
+      if (showSplit && resultIsSurface) mat.color.set(surfaceColor);
       else mat.color.set(mat.vertexColors ? 0xffffff : part.color_hex || palette[id%palette.length]);
       mat.emissive.setHex(showSplit && selectedPartId===id ? 0x36220c : 0x000000);
       mat.wireframe=wireframe;
@@ -780,7 +797,7 @@ export const Viewport3D: React.FC<Viewport3DProps> = ({
     const mat=mesh.material;
     if (!(mat instanceof THREE.MeshStandardMaterial)) return;
     const geometry=mesh.geometry;
-    const cuts=splitActive ? cutSpecs.filter(c=>c.enabled && !hiddenCutIds.includes(c.id) && c.stroke_kind==='seam' && c.stroke?.length) : [];
+    const cuts=splitActive ? cutSpecs.filter(c=>guideState(c,hiddenCutIds,conflicts)!=='hidden' && c.stroke_kind==='seam' && c.stroke?.length) : [];
     if (!cuts.length) {
       if (!mesh.userData.tint) return;
       if (mesh.userData.originalColor) geometry.setAttribute('color',mesh.userData.originalColor);
@@ -796,14 +813,19 @@ export const Viewport3D: React.FC<Viewport3DProps> = ({
     const color: THREE.BufferAttribute=mesh.userData.tint ??=new THREE.BufferAttribute(new Uint8Array(position.count*3),3,true);
     const base=new THREE.Color(0xb9b9bc);
     color.array.fill(Math.round(base.r*255));
-    for (const cut of cuts) {
+    const layers=cuts.map(cut=>{
       const knots=cut.stroke!;
       let mask=masks.current.get(knots);
       if (!mask) {
         mask=flood(toScene(cut.origin,offset()),axis(cut.normal),knots.map(p=>toScene(p,offset())));
         masks.current.set(knots,mask);
       }
-      const tint=new THREE.Color(cut.id===selectedCutId || cut.label==='Neck' ? 0xffb44a : cut.label.endsWith('hip') ? 0x789cdb : 0x75c9c5);
+      return {cut,mask};
+    });
+    for (const {cut,mask} of coverageOrder(layers)) {
+      const tint=new THREE.Color(cut.label==='Neck' ? 0xffb44a : cut.label.endsWith('hip') ? 0x789cdb :
+        cut.label.endsWith('shoulder') ? 0x75c9c5 : 0xd5ad91);
+      if (cut.id===selectedCutId) tint.lerp(new THREE.Color(0xffbd73),.22);
       const r=Math.round(tint.r*255),g=Math.round(tint.g*255),b=Math.round(tint.b*255);
       for(let i=0;i<mask.length;i++) if(mask[i]) {
         color.array[3*i]=r;color.array[3*i+1]=g;color.array[3*i+2]=b;
@@ -813,14 +835,13 @@ export const Viewport3D: React.FC<Viewport3DProps> = ({
     color.needsUpdate=true;
     mat.color.set(0xffffff);
     if(!mat.vertexColors){mat.vertexColors=true;mat.needsUpdate=true;}
-  },[activeParts,showSplit,splitActive,selectedCutId,cutSpecs,hiddenCutIds,theme]);
+  },[activeParts,showSplit,splitActive,selectedCutId,cutSpecs,hiddenCutIds,conflicts,theme]);
 
   // Update explode offset smoothly
   useEffect(() => {
     const k = showSplit ? explodeMm : 0;
     for (const { mesh, dir } of partMeshesRef.current) {
-      // CAD (dx, dy, dz) -> Three.js (dx, dz, -dy)
-      mesh.position.set(dir[0] * k, dir[2] * k, -dir[1] * k);
+      mesh.position.copy(explodeOffset(dir,k));
     }
   }, [explodeMm, showSplit, activeParts]);
 
@@ -850,32 +871,32 @@ export const Viewport3D: React.FC<Viewport3DProps> = ({
     if (!group) return;
     disposeGroup(group);
     if (!showSplit || !showJoints || !resultIsSurface || !explodeMm) return;
-    const fixed=meshFor(0);
-    if (!fixed?.visible) return;
-    reports.forEach((report,i)=>{
-      const loose=meshFor(i+1);
-      if (!loose?.visible) return;
+    reports.forEach(report=>{
+      if (report.socket_part==null || report.peg_part==null || report.socket_part===report.peg_part) return;
+      const socketOwner=meshFor(report.socket_part), pegOwner=meshFor(report.peg_part);
+      if (!socketOwner?.visible || !pegOwner?.visible) return;
       for (const joint of report.joints) {
-        const {socket,peg}=jointPair(joint.center,offset(),fixed.position,loose.position);
+        const {socket,peg}=jointPair(joint.center,offset(),socketOwner.position,pegOwner.position);
         const line=new THREE.Line(new THREE.BufferGeometry().setFromPoints([socket,peg]),
-          new THREE.LineDashedMaterial({color:i+1===activeIndex ? orange : 0x8496a4,dashSize:1.8,gapSize:1.4,toneMapped:false}));
+          new THREE.LineDashedMaterial({color:report===activeReport ? orange : 0x8496a4,dashSize:1.8,gapSize:1.4,toneMapped:false}));
         line.computeLineDistances();
         group.add(line);
       }
     });
-  },[activeParts,isolatedPart,hiddenPartIds,reports,showJoints,showSplit,resultIsSurface,explodeMm,activeIndex]);
+  },[activeParts,isolatedPart,hiddenPartIds,reports,showJoints,showSplit,resultIsSurface,explodeMm,activeReport]);
   useEffect(()=>{
-    if (!jointFocusReq || !showSplit || !resultIsSurface) return;
-    const id=jointFocusReq.partIndex, camera=cameraRef.current;
-    const report=reports[id-1], joint=report?.joints[0], a=meshFor(0), b=meshFor(id);
-    if (!a || !b || !joint || !camera) return;
-    const {socket,peg}=jointPair(joint.center,offset(),a.position,b.position);
-    const normal=axis(report.plane_normal);
-    const dir=front.clone().addScaledVector(normal,-normal.dot(front));
-    if (dir.lengthSq()<.01) dir.copy(normal).cross(UP);
-    if (dir.lengthSq()<.01) dir.set(1,0,0);
-    frame(camera,target,new THREE.Box3().setFromPoints([socket,peg]).expandByScalar(Math.max(7,joint.radius_mm*2)),dir.normalize().addScaledVector(normal,.16));
-  },[jointFocusReq?.seq]);
+    const camera=cameraRef.current;
+    if (!jointFocusReq || !activeReport || !mating || !camera) return;
+    const a=meshFor(activeReport.socket_part), b=meshFor(activeReport.peg_part);
+    if (!a?.visible || !b?.visible) return;
+    const {socket,peg}=jointPair(mating.center,offset(),a.position,b.position);
+    frameJoint(camera,target,socket,peg,axis(activeReport.plane_normal),front,mating.radius_mm);
+  },[jointFocusReq?.seq,jointFocusReq?.reportIndex,activeReport,explodeMm]);
+  useEffect(()=>{
+    const camera = cameraRef.current;
+    if (!showSplit || !resultIsSurface || !camera || jointFocusReq || isolatedPart != null) return;
+    frameExploded(camera, target, shownBox());
+  }, [explodeMm]);
   useEffect(()=>{
     const camera=cameraRef.current;
     const knots=seam?.stroke;
@@ -1027,7 +1048,9 @@ export const Viewport3D: React.FC<Viewport3DProps> = ({
       const pts=c.stroke.map(p=>toScene(p,offset()));
       const sel=c.id===selectedCutId;
       const isSeam=c.stroke_kind==='seam';
-      const tube=buildStrokeTube(pts,sel?orange:theme==='dark'?0x79dddd:0x00777f,1,isSeam || !!c.closed_contour);
+      const failed=conflicts.includes(c.id);
+      const lineColor=failed ? conflictColor : sel ? orange : theme==='dark'?0x79dddd:0x00777f;
+      const tube=buildStrokeTube(pts,lineColor,1,isSeam || !!c.closed_contour,failed ? .95 : .4);
       if (tube) {
         tube.userData={cut:c};
         g.add(tube);
@@ -1038,7 +1061,7 @@ export const Viewport3D: React.FC<Viewport3DProps> = ({
         g.add(node);
       });
     }
-  },[visibleCuts,selectedCutId,selectedPointIndex,theme,drawing,activeParts]);
+  },[visibleCuts,selectedCutId,selectedPointIndex,theme,drawing,activeParts,conflicts]);
   // All updates are demand-driven, including overlays and camera movement.
   useEffect(()=>render.current());
 
@@ -1395,7 +1418,7 @@ export const Viewport3D: React.FC<Viewport3DProps> = ({
     if (!splitActive || drawing) refreshDraft();
     else clearDraft();
     if (brushCursorRef.current) brushCursorRef.current.visible=false;
-  },[tool,showSplit,splitActive]);
+  },[tool,showSplit,splitActive,rejectedDraft,conflictColor]);
   // Brush actions from the App-level shortcut dispatcher (keyed on seq; ignores a request present at mount)
   const lastBrushSeqRef = useRef(brushActionReq?.seq ?? 0);
   useEffect(() => {
@@ -1439,13 +1462,13 @@ export const Viewport3D: React.FC<Viewport3DProps> = ({
     render.current();
   };
   const focusFace=(peg:boolean)=>{
-    if (!mating || !cameraRef.current) return;
-    const obj=meshFor(peg ? activeIndex:0);
-    if (!obj) return;
-    const dir=axis(reports[activeIndex-1].plane_normal).multiplyScalar(peg?-1:1);
+    if (!activeReport || !mating || !cameraRef.current) return;
+    const id=peg ? activeReport.peg_part : activeReport.socket_part;
+    const obj=meshFor(id);
+    if (!obj?.visible) return;
+    const dir=axis(activeReport.plane_normal).multiplyScalar(peg?-1:1);
     const r=Math.max(mating.radius_mm*3,6);
     const center=toScene(mating.center,offset()).add(obj.position);
-    const id=peg?activeIndex:0;
     faceFocus.current={id,box:new THREE.Box3().setFromCenterAndSize(center,new THREE.Vector3(r,r,r)),dir};
     onSelectPart?.(id);
     onIsolatePart?.(id);
@@ -1457,7 +1480,9 @@ export const Viewport3D: React.FC<Viewport3DProps> = ({
   const chosen={background:'var(--studio-accent)',color:'var(--studio-on-accent)'};
   const shownPart=activeParts.find(p=>p.part_index===selectedPartId);
   const hasFocus=showSplit && shownPart && !hiddenPartIds.includes(shownPart.part_index) && (isolatedPart==null||isolatedPart===shownPart.part_index);
-  const insetLabel=mating ? (vi?'Lỗ nhận':'Socket') : seam ? (seam.label==='Neck' ? (vi?'Sau gáy':'Nape'):(vi?'Mặt đối diện':'Reverse side')) : hasFocus ? partName(shownPart.name,lang):'';
+  const ownerLabel=(id:number)=>partName(activeParts.find(p=>p.part_index===id)?.name ?? `#${id}`,lang);
+  const insetLabel=activeReport ? `${vi?'Lỗ':'Socket'} · ${ownerLabel(activeReport.socket_part)}` :
+    seam ? (vi?'Mặt đối diện':'Reverse side') : hasFocus ? partName(shownPart.name,lang):'';
 
   return (
     <div className="relative flex-1 min-w-0 h-full overflow-hidden select-none" style={{background:'var(--viewport-bg)', containerType:'inline-size'}}
@@ -1492,7 +1517,7 @@ export const Viewport3D: React.FC<Viewport3DProps> = ({
           <button className={icon} title={vi?'Phóng to':'Zoom in'} onClick={()=>zoom(1/1.2)}><Plus size={16}/></button>
           <button className={icon} title={vi?'Vừa khung (End / F6)':'Fit (End / F6)'} onClick={()=>fitView('fit')}><Maximize2 size={16}/></button>
         </div>
-        {insetLabel && [insetLabel,...(mating?[vi?'Chốt lắp':'Peg']:[])].map((label,i)=><button
+        {insetLabel && [insetLabel,...(activeReport?[`${vi?'Chốt':'Peg'} · ${ownerLabel(activeReport.peg_part)}`]:[])].map((label,i)=><button
           key={i} ref={i===0?insetRef:inset2Ref} type="button" title={label} disabled={!!mating && !onIsolatePart}
           className={`absolute left-4 overflow-hidden text-left ${card}`} style={{width:'clamp(108px,18%,202px)',height:'clamp(92px,21%,184px)',bottom:i===0?'16px':'calc(clamp(92px,21%,184px) + 24px)',borderColor:'var(--studio-border)',background:'transparent'}}
           onClick={()=>mating?focusFace(i===1):seam?reverse():fitView('fit')}>
@@ -1504,14 +1529,18 @@ export const Viewport3D: React.FC<Viewport3DProps> = ({
           {tool==='brush' ? <>
             {(['draw','erase'] as BrushMode[]).map(mode=><button key={mode} className={chip} style={mode===brushMode?chosen:{}} onClick={()=>setBrushMode(mode)}>{mode==='draw'?t.brushDraw:t.brushErase}</button>)}
             {(['auto','patch','ring'] as BrushShape[]).map(shape=><button key={shape} className={chip} style={shape===brushShape?chosen:{}} onClick={()=>setBrushShape(shape)}>{shape==='auto'?(vi?'Tự động':'Auto'):shape==='patch'?(vi?'Mảng':'Patch'):(vi?'Vòng':'Ring')}</button>)}
-          </> : <span className="px-2">{closed ? (vi?'Đã khép kín':'Closed') : draftInfo.pts<4 ? (vi?'Bấm lên bề mặt để thêm điểm':'Click the surface to add points') : (vi?'Bấm điểm đầu để khép kín':'Click the first point to close')}</span>}
+          </> : rejectedDraft ? <span className="px-2" role="status" style={{color:theme==='dark'?'#ff9191':'#a41220'}}>
+            {vi?'Đường chưa hợp lệ · Hoàn tác để sửa':'Invalid guide · Undo to edit'}
+          </span> : <span className="px-2">{closed ? (vi?'Đã khép kín':'Closed') : draftInfo.pts<4 ? (vi?'Bấm lên bề mặt để thêm điểm':'Click the surface to add points') : (vi?'Bấm điểm đầu để khép kín':'Click the first point to close')}</span>}
           <span className="px-1 tabular-nums">{draftInfo.pts} {t.brushPoints}</span>
           <button className={icon} disabled={busy || !draftInfo.undo} onClick={undoDraft} title={t.brushUndo}><RotateCcw size={15}/></button>
           <button className={icon} disabled={busy || !draftInfo.strokes} onClick={clearDraft} title={t.brushClear}><X size={15}/></button>
           <button className={chip} style={chosen} disabled={busy || draftInfo.pts<4 || (tool==='seam'&&!closed)} onClick={()=>void confirmDraft()}><Check size={15}/>{vi?'Thêm đường cắt':'Add cut'}</button>
         </div>}
         {visibleCuts.some(c=>c.stroke_kind==='seam') && !drawing && <div className={`absolute left-1/2 -translate-x-1/2 max-w-[44%] pointer-events-none text-center px-2 py-1.5 ${card}`} style={{...tone,bottom:'clamp(16px, 850px - 100cqw, 66px)'}}>
-          {seam ? `${seamName(seam.label,lang)} · `:''}{vi?'Màu vùng dự kiến':'Estimated coverage'}{seam && (vi?' · Shift + bấm để thêm điểm':' · Shift + click to add a point')}
+          {rejected.length ? <span role="status" style={{color:theme==='dark'?'#ff9191':'#a41220'}}>
+            {vi?'Cần sửa: ':'Check: '}{rejected.map(c=>`${seamName(c.label,lang)} #${c.id}`).join(' · ')}
+          </span> : <>{seam ? `${seamName(seam.label,lang)} · `:''}{vi?'Màu vùng dự kiến':'Estimated coverage'}{seam && (vi?' · Shift + bấm để thêm điểm':' · Shift + click to add a point')}</>}
         </div>}
         {menu && <div className={`absolute flex flex-col p-1.5 ${card}`} style={{...tone,left:menu.x,top:menu.y}} onPointerDown={e=>e.stopPropagation()}>
           <button className={chip} onClick={()=>{setMenu(null);fitView('fit');}}><Maximize2 size={14}/>{vi?'Vừa vùng chọn':'Fit selection'}</button>

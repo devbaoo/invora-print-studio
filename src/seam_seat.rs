@@ -475,38 +475,97 @@ fn tri_dist2(p: DVec3, [a, b, c]: Tri) -> f64 {
     (p - (a + ab * (vb * s) + ac * (vc * s))).length_squared()
 }
 
-/// Preserve exact oriented coordinates, not vertex IDs, across later compaction.
-pub(crate) struct SocketGuard {
+/// Save oriented world-space faces, not vertex IDs: every subsequent cut
+/// compacts the mesh and can move an entire joint side into the new part.
+struct JointSide {
     faces: HashSet<[[u32; 3]; 3]>,
-    bore: Vec<Tri>,
-    required: f32,
+    shaft: Vec<Tri>,
+    lo: glam::Vec3,
+    hi: glam::Vec3,
 }
 
 fn face_key(m: &Mesh, t: [u32; 3]) -> [[u32; 3]; 3] {
     t.map(|i| m.v[i as usize].to_array().map(f32::to_bits))
 }
 
-impl SocketGuard {
-    pub(crate) fn capture(r: &SplitResult, cap_start: usize, required: f32) -> Self {
-        let m = &r.part_a;
-        let faces = m.t[cap_start..].iter().map(|&t| face_key(m,t)).collect();
-        // Last faces are the two triangles per wall segment plus the floor fan.
-        let n = KEY_SEGMENTS + usize::from(r.report.joints[0].kind == JointKind::KeyedPeg);
-        let bore = tris(m, m.t.len()-3*n..m.t.len()).collect();
-        Self { faces, bore, required }
+impl JointSide {
+    fn capture(m: &Mesh, start: usize, cap_len: usize) -> Self {
+        let keys = &m.t[start..];
+        let faces = keys.iter().map(|&t| face_key(m, t)).collect();
+        let shaft = tris(m, start + cap_len..m.t.len()).collect();
+        let first = m.v[keys[0][0] as usize];
+        let (lo, hi) = keys.iter().fold((first, first), |(lo, hi), t| {
+            let p = m.v[t[0] as usize];
+            (lo.min(p), hi.max(p))
+        });
+        Self { faces, shaft, lo, hi }
     }
 
-    pub(crate) fn recheck(&self, m: &Mesh, report: &mut SplitReport) -> Result<(), String> {
+    // Reject most of a full-resolution body before hashing any coordinates.
+    fn near(&self, m: &Mesh, t: [u32; 3]) -> bool {
+        let p = m.v[t[0] as usize];
+        p.cmpge(self.lo).all() && p.cmple(self.hi).all()
+    }
+
+    fn count(&self, m: &Mesh) -> usize {
+        m.t.iter().filter(|&&t| self.near(m, t) && self.faces.contains(&face_key(m, t))).count()
+    }
+
+    fn wall(&self, m: &Mesh, label: &str, required: f32) -> Result<f32, String> {
         let mut missing = self.faces.clone();
-        let skin = m.t.iter().filter(|&&t| !missing.remove(&face_key(m,t)))
+        let skin = m.t.iter()
+            .filter(|&&t| !self.near(m, t) || !missing.remove(&face_key(m, t)))
             .map(|t| t.map(|i| m.v[i as usize].as_dvec3()));
-        let wall = wall_distance(&self.bore, skin) as f32;
-        if !missing.is_empty() { return Err("An earlier socket or mating surface was cut away".into()); }
-        if !wall.is_finite() || wall < self.required {
-            return Err(format!("An earlier socket wall is too thin ({wall:.3} mm)"));
+        let wall = wall_distance(&self.shaft, skin) as f32;
+        if !missing.is_empty() {
+            return Err(format!("An earlier {label} or mating surface was cut away"));
         }
-        report.min_measured_wall_mm = wall;
-        report.joints[0].wall_mm = wall;
+        if !wall.is_finite() || wall < required {
+            return Err(format!("An earlier {label} wall is too thin ({wall:.3} mm)"));
+        }
+        Ok(wall)
+    }
+}
+
+pub(crate) struct JointGuard {
+    socket: JointSide,
+    peg: JointSide,
+    required: f32,
+}
+
+impl JointGuard {
+    pub(crate) fn capture(r: &SplitResult, a_start: usize, b_start: usize, required: f32) -> Self {
+        // The annuli have equal face counts. Only the socket always ends in
+        // exactly two wall triangles plus a floor triangle per segment: the
+        // peg can also have a chamfer, which belongs to its protected shaft.
+        let n = KEY_SEGMENTS + usize::from(r.report.joints[0].kind == JointKind::KeyedPeg);
+        let cap_len = r.part_a.t.len() - a_start - 3 * n;
+        Self {
+            socket: JointSide::capture(&r.part_a, a_start, cap_len),
+            peg: JointSide::capture(&r.part_b, b_start, cap_len),
+            required,
+        }
+    }
+
+    /// A side may move intact to B; it must not be clipped or shared by A and B.
+    pub(crate) fn detaches(&self, a: &Mesh, b: &Mesh, peg: bool) -> Result<bool, String> {
+        let side = if peg { &self.peg } else { &self.socket };
+        let n = side.faces.len();
+        match (side.count(a), side.count(b)) {
+            (a, 0) if a == n => Ok(false),
+            (0, b) if b == n => Ok(true),
+            _ => {
+                let name = if peg { "peg" } else { "socket" };
+                Err(format!("This seam cuts through an earlier {name} or its mating surface"))
+            }
+        }
+    }
+
+    pub(crate) fn recheck(&self, socket: &Mesh, peg: &Mesh, report: &mut SplitReport) -> Result<(), String> {
+        let socket_wall = self.socket.wall(socket, "socket", self.required)?;
+        let peg_wall = self.peg.wall(peg, "peg", self.required)?;
+        report.min_measured_wall_mm = socket_wall.min(peg_wall);
+        report.joints[0].wall_mm = socket_wall;
         Ok(())
     }
 }
@@ -572,18 +631,57 @@ mod tests {
     }
 
     #[test]
+    fn both_key_owners_can_move_but_not_split_or_disappear() {
+        let (orig,a,b,mut spec) = fixture(-16.);
+        for chamfer in [0., 0.6] {
+            spec.chamfer = chamfer;
+            let mut r = close_seam(&orig,a.clone(),b.clone(),&[0,1,2,3],&spec).unwrap();
+            let guard = JointGuard::capture(&r, a.t.len(), b.t.len(), spec.min_wall);
+            for (owner, peg) in [(&r.part_a,false),(&r.part_b,true)] {
+                // Compaction can renumber every vertex without changing the joint.
+                let mut moved = owner.clone();
+                moved.t.reverse();
+                compact(&mut moved);
+                assert!(guard.detaches(&orig, &moved, peg).unwrap());
+                assert!(!guard.detaches(&moved, &orig, peg).unwrap());
+                assert!(guard.detaches(&moved, owner, peg).is_err());
+                assert!(guard.detaches(&orig, &orig, peg).is_err());
+                let mut damaged = moved.clone();
+                let mut fragment = moved.clone();
+                fragment.t = damaged.t.drain(0..1).collect();
+                assert!(guard.detaches(&damaged, &fragment, peg).is_err());
+                assert!(guard.detaches(&orig, &damaged, peg).is_err());
+            }
+            let mut damaged = r.part_b.clone();
+            damaged.t.pop();
+            assert!(guard.recheck(&r.part_a, &damaged, &mut r.report).is_err());
+        }
+    }
+
+    #[test]
+    fn new_cut_must_leave_solid_material_behind_peg() {
+        let (orig,a,b,spec) = fixture(-16.);
+        let mut r = close_seam(&orig,a,b,&[0,1,2,3],&spec).unwrap();
+        let guard = JointGuard::capture(&r, 10, 10, spec.min_wall);
+        guard.recheck(&r.part_a, &r.part_b, &mut r.report).unwrap();
+        for v in &mut r.part_b.v { if v.z > 15. { v.z = 1.25; } }
+        assert!(r.part_b.is_watertight());
+        assert!(guard.recheck(&r.part_a, &r.part_b, &mut r.report).unwrap_err().contains("peg"));
+    }
+
+    #[test]
     fn final_body_must_retain_the_socket_and_floor_wall() {
         let (orig,a,b,spec) = fixture(-16.);
         let mut r = close_seam(&orig,a,b,&[0,1,2,3],&spec).unwrap();
-        let guard = SocketGuard::capture(&r, 10, spec.min_wall);
-        guard.recheck(&r.part_a, &mut r.report).unwrap();
+        let guard = JointGuard::capture(&r, 10, 10, spec.min_wall);
+        guard.recheck(&r.part_a, &r.part_b, &mut r.report).unwrap();
         let floor = r.report.plane_origin.z - r.report.joints[0].depth_mm;
         for v in &mut r.part_a.v { if v.z < floor - 0.5 { v.z = floor - 1.75; } }
-        guard.recheck(&r.part_a, &mut r.report).unwrap();
+        guard.recheck(&r.part_a, &r.part_b, &mut r.report).unwrap();
         assert!((r.report.min_measured_wall_mm - 1.75).abs() < 1e-4);
         for v in &mut r.part_a.v { if v.z < floor - 0.5 { v.z = floor - 1.25; } }
-        assert!(guard.recheck(&r.part_a, &mut r.report).is_err());
-        assert!(guard.recheck(&orig, &mut r.report).is_err());
+        assert!(guard.recheck(&r.part_a, &r.part_b, &mut r.report).is_err());
+        assert!(guard.recheck(&orig, &r.part_b, &mut r.report).is_err());
     }
 
     #[test]

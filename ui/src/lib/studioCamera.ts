@@ -69,3 +69,20 @@ export function frame(camera: PerspectiveCamera, target: Vector3, box: Box3, dir
   camera.position.copy(target).addScaledVector(dir,distance);
   update(camera,target);
 }
+
+/** Look across the gap, not down the axis where one part would occlude the other. */
+export function frameJoint(
+  camera: PerspectiveCamera, target: Vector3, socket: Vector3, peg: Vector3,
+  normal: Vector3, front: Vector3, radius: number,
+) {
+  const dir=front.clone().addScaledVector(normal,-normal.dot(front));
+  if (dir.lengthSq()<.01) dir.copy(normal).cross(camera.up);
+  if (dir.lengthSq()<.01) dir.set(1,0,0);
+  const bounds = new Box3().setFromPoints([socket,peg]).expandByScalar(Math.max(7,radius*2));
+  frame(camera,target,bounds,dir.normalize().addScaledVector(normal,.16));
+}
+
+/** Exploding a branch can move its tip by several slider lengths. Keep the viewing angle. */
+export function frameExploded(camera: PerspectiveCamera, target: Vector3, box: Box3) {
+  frame(camera, target, box, camera.position.clone().sub(target));
+}

@@ -8,7 +8,9 @@ import type {
   CutSpecDto,
   EnvironmentDto,
   GeneratedPresetBundle,
+  Lang,
   LoadModelResponse,
+  SplitAnalysisDto,
   MultiSplitResponseDto,
   PowerSettings,
   PresetRequest,
@@ -59,7 +61,12 @@ export async function getEnvironment(): Promise<EnvironmentDto> {
 let revision = 0;
 let modelId = 0;
 let latestLoad = 0;
-const nextRevision = () => (revision = Math.max(Date.now() * 1000, revision + 1));
+let analysisId = 0;
+let analyzedResultId: number | null = null;
+const nextRevision = () => {
+  analyzedResultId = null;
+  return (revision = Math.max(Date.now() * 1000, revision + 1));
+};
 const staleResult = () => new Error("Mô hình hoặc thiết lập đã thay đổi. Vui lòng thử lại.");
 
 export async function invalidateSplit(): Promise<void> {
@@ -114,15 +121,38 @@ export async function loadModel(
   return result;
 }
 
+function presetTarget(resultId?: number | null) {
+  if (resultId == null) return null;
+  if (resultId !== revision || resultId !== analyzedResultId) throw staleResult();
+  return { result_id: resultId, analysis_id: analysisId };
+}
+
+export async function analyzeSplit(
+  resultId: number, req: PresetRequest, power: PowerSettings, smooth: boolean,
+): Promise<SplitAnalysisDto> {
+  if (resultId !== revision) throw staleResult();
+  if (!isTauriRuntime()) requireDesktop();
+  analyzedResultId = null;
+  const target = { result_id: resultId, analysis_id: ++analysisId };
+  const data = await invoke<SplitAnalysisDto>('analyze_split_cmd', { target, req, power, smooth });
+  if (target.analysis_id !== analysisId || data.result_id !== revision) throw staleResult();
+  analyzedResultId = resultId;
+  return data;
+}
+
 export async function generatePreset(
   req: PresetRequest,
   power: PowerSettings,
+  resultId?: number | null,
 ): Promise<[GeneratedPresetBundle, CostBreakdown]> {
+  const target = presetTarget(resultId);
   if (!isTauriRuntime()) {
     const r = buildMockLoadResponse("Goku+bust.3mf");
     return [r.bundle!, r.cost];
   }
-  return invoke<[GeneratedPresetBundle, CostBreakdown]>("generate_preset_cmd", { req, power });
+  const response = await invoke<[GeneratedPresetBundle, CostBreakdown]>("generate_preset_cmd", { req, power, target });
+  if (target && (target.analysis_id !== analysisId || target.result_id !== revision)) throw staleResult();
+  return response;
 }
 
 export async function exportPreset(
@@ -130,7 +160,9 @@ export async function exportPreset(
   nextToFile: boolean,
   customPath: string | null,
   overwrite: boolean,
+  resultId?: number | null,
 ): Promise<ActionOutcomeDto> {
+  const target = presetTarget(resultId);
   if (!isTauriRuntime()) {
     return { ok: true, message: "Demo mode: exported preset JSON.", paths: [] };
   }
@@ -139,6 +171,7 @@ export async function exportPreset(
     nextToFile,
     customPath,
     overwrite,
+    target,
   });
 }
 
@@ -146,7 +179,9 @@ export async function installPreset(
   req: PresetRequest,
   includeFilament: boolean,
   overwrite: boolean,
+  resultId?: number | null,
 ): Promise<ActionOutcomeDto> {
+  const target = presetTarget(resultId);
   if (!isTauriRuntime()) {
     return {
       ok: true,
@@ -158,6 +193,7 @@ export async function installPreset(
     req,
     includeFilament,
     overwrite,
+    target,
   });
 }
 
@@ -183,12 +219,63 @@ export async function suggestCuts(surface = false): Promise<CutSpecDto[]> {
   return cuts;
 }
 
+const seamErrors = {
+  duplicate: {
+    vi: 'Hai đường tách trùng nhau. Xóa hoặc tắt một trong hai đường màu đỏ.',
+    en: 'These seams overlap exactly. Remove or disable one of the highlighted seams.',
+  },
+  damage: {
+    vi: 'Đường tách đi qua chốt hoặc lỗ đã tạo. Dời đường màu đỏ ra xa khớp.',
+    en: 'The seam damages an existing peg or socket. Move the highlighted seam away from the joint.',
+  },
+  joint: {
+    vi: 'Không đủ chỗ cho chốt và thành lỗ an toàn. Dời đường màu đỏ sang vùng dày hơn hoặc chỉnh trục lắp.',
+    en: 'The joint cannot fit with a safe wall. Move the highlighted seam to a thicker area or adjust the insertion axis.',
+  },
+  loop: {
+    vi: 'Vòng tách không xác định được một phần riêng. Khép vòng quanh đúng một phần và tránh tự cắt.',
+    en: 'The seam does not isolate a single part. Close the loop around one part without crossing it.',
+  },
+  assembly: {
+    vi: 'Các phần va vào nhau khi lắp. Chỉnh trục lắp hoặc vị trí đường màu đỏ.',
+    en: 'Parts collide during assembly. Adjust the insertion axis or move the highlighted seam.',
+  },
+};
+
+export class SplitError extends Error {
+  code: string;
+  cutIds: number[];
+
+  constructor(message: string, code: string, cutIds: number[]) {
+    super(message);
+    this.name = 'SplitError';
+    this.code = code;
+    this.cutIds = cutIds;
+  }
+
+  static from(error: unknown, lang: Lang): SplitError {
+    const raw = error instanceof Error ? error.message : String(error);
+    const match = /^seam:(\d+(?:,\d+)*)?:(loop|joint|damage|assembly):/.exec(raw);
+    if (!match) {
+      const vi: Record<string, string> = {
+        'Part exceeds build volume': 'Có phần vượt kích thước bàn in. Tách phần này thành các phần nhỏ hơn.',
+        'Parts do not fit the plate; export assembled and use multiple plates': 'Không đủ chỗ trên bàn in. Tắt xếp bàn khi xuất và chia ra nhiều bàn trong phần mềm cắt lớp.',
+        'Repair or orient the solid before cutting seams': 'Hãy sửa lưới hoặc hướng mặt trước khi tách.',
+      };
+      return new SplitError(lang === 'vi' && Object.hasOwn(vi, raw) ? vi[raw] : raw, 'split', []);
+    }
+    const code = raw.endsWith(':Duplicate seam') ? 'duplicate' : match[2] as keyof typeof seamErrors;
+    return new SplitError(seamErrors[code][lang], code, match[1] ? match[1].split(',').map(Number) : []);
+  }
+}
+
 export async function strokeToCut(
   points: [number, number, number][],
   normals: [number, number, number][],
   viewDir: [number, number, number],
   closedContour: boolean | null = null,
   surface = false,
+  lang: Lang = 'vi',
 ): Promise<CutSpecDto> {
   if (!isTauriRuntime()) {
     if (surface) requireDesktop();
@@ -210,7 +297,8 @@ export async function strokeToCut(
     };
   }
   const before = revision;
-  const cut = await invoke<CutSpecDto>("stroke_to_cut_cmd", { points, normals, viewDir, closedContour, surface, modelId });
+  const cut = await invoke<CutSpecDto>("stroke_to_cut_cmd", { points, normals, viewDir, closedContour, surface, modelId })
+    .catch(err => { throw SplitError.from(err, lang); });
   if (before !== revision) throw staleResult();
   return cut;
 }
@@ -247,6 +335,7 @@ export async function splitByColor(params: ColorSplitRequestDto): Promise<ColorS
 export async function splitMulti(
   cuts: CutSpecDto[],
   arrangePlate: boolean,
+  lang: Lang = 'vi',
 ): Promise<MultiSplitResponseDto> {
   const requestId = nextRevision();
   if (!isTauriRuntime()) {
@@ -291,7 +380,8 @@ export async function splitMulti(
       })),
     };
   }
-  const packet = await invoke<ArrayBuffer>("split_multi_cmd", { cuts, arrangePlate, requestId, modelId });
+  const packet = await invoke<ArrayBuffer>("split_multi_cmd", { cuts, arrangePlate, requestId, modelId })
+    .catch(err => { throw SplitError.from(err, lang); });
   return currentSplit(previewPacket<MultiSplitResponseDto>(packet));
 }
 
@@ -318,7 +408,9 @@ export async function computeCost(
   req: PresetRequest,
   power: PowerSettings,
   priceOverride: number | null,
+  resultId?: number | null,
 ): Promise<CostBreakdown> {
+  const target = presetTarget(resultId);
   if (!isTauriRuntime()) {
     const watts = power.printer_watts;
     const rate =
@@ -349,14 +441,19 @@ export async function computeCost(
       source_detail: "heuristic estimate",
     };
   }
-  return invoke<CostBreakdown>("compute_cost_cmd", { req, power, priceOverride });
+  const response = await invoke<CostBreakdown>("compute_cost_cmd", { req, power, priceOverride, target });
+  if (target && (target.analysis_id !== analysisId || target.result_id !== revision)) throw staleResult();
+  return response;
 }
 
 export async function runSlicer(
   req: PresetRequest,
   power: PowerSettings,
 ): Promise<[SlicerMetrics, CostBreakdown]> {
-  return invoke<[SlicerMetrics, CostBreakdown]>("run_slicer_cmd", { req, power });
+  const source = modelId;
+  const response = await invoke<[SlicerMetrics, CostBreakdown]>("run_slicer_cmd", { req, power, modelId });
+  if (source !== modelId) throw staleResult();
+  return response;
 }
 
 export async function savePrices(prices: Record<string, number>): Promise<ActionOutcomeDto> {

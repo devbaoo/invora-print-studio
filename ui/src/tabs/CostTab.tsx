@@ -18,11 +18,13 @@ import {
 
 interface CostTabProps {
   cost: CostBreakdown;
+  refreshing?: boolean;
   req: PresetRequest;
   power: PowerSettings;
   catalog: CatalogItemDto[];
   evnEffective: string;
   slicerName: string | null;
+  splitBasis?: boolean;
   slicing: boolean;
   lang: Lang;
   onUpdateReq: (patch: Partial<PresetRequest>) => void;
@@ -47,6 +49,8 @@ export const CostTab: React.FC<CostTabProps> = ({
   catalog,
   evnEffective,
   slicerName,
+  splitBasis = false,
+  refreshing = false,
   slicing,
   lang,
   onUpdateReq,
@@ -68,8 +72,8 @@ export const CostTab: React.FC<CostTabProps> = ({
 
   return (
     <div className="space-y-5">
-      {/* Primary Cost Summary — clean typographic hierarchy */}
-      <div
+      {/* Keep sliders mounted while the estimate refreshes. */}
+      {refreshing ? <div className="h-40" aria-busy="true"/> : <div
         className="p-4 rounded-xl border space-y-3"
         style={{
           background: "var(--studio-well)",
@@ -141,12 +145,12 @@ export const CostTab: React.FC<CostTabProps> = ({
             <div className="font-mono-num font-semibold mt-0.5">{formatNumber(cost.kwh, 2)} kWh</div>
           </div>
         </div>
-      </div>
+      </div>}
 
       {/* Batch quantity */}
       <SliderRow
         label={t.batch}
-        valueLabel={`${req.batch_qty}× (${formatVnd(cost.per_unit_vnd)} ${t.perUnitSuffix})`}
+        valueLabel={refreshing ? `${req.batch_qty}×` : `${req.batch_qty}× (${formatVnd(cost.per_unit_vnd)} ${t.perUnitSuffix})`}
         min={1}
         max={20}
         step={1}
@@ -154,8 +158,8 @@ export const CostTab: React.FC<CostTabProps> = ({
         onChange={(batch_qty) => onUpdateReq({ batch_qty })}
       />
 
-      {/* Slicer CLI status */}
-      <div
+      {/* The source-file slicer would measure a different geometry. */}
+      {!splitBasis && <div
         className="flex items-center justify-between gap-3 px-3.5 py-2.5 rounded-xl border text-xs"
         style={{ borderColor: "var(--studio-border)" }}
       >
@@ -170,7 +174,7 @@ export const CostTab: React.FC<CostTabProps> = ({
             {slicing ? t.slicing : t.runSlicer}
           </StudioButton>
         )}
-      </div>
+      </div>}
 
       {/* EVN Electricity settings */}
       <div className="space-y-3.5 pt-1 border-t" style={{ borderColor: "var(--studio-border)" }}>

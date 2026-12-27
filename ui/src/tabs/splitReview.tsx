@@ -1,4 +1,5 @@
-import { ArrowLeft, Box, ChevronDown, Download, ExternalLink, Eye, Focus, Scan } from 'lucide-react';
+import { ArrowLeft, Box, ChartColumn, ChevronDown, Download, ExternalLink, Eye, Focus, Scan } from 'lucide-react';
+import { visibleJoint } from '../lib/studioGeometry';
 import { COPY } from '../lib/i18n';
 import { partName, splitCopy, splitNumber } from '../lib/splitCopy';
 import type { Lang, MultiSplitResponseDto, SplitReportDto } from '../lib/types';
@@ -12,10 +13,13 @@ export function SplitReview(p: SplitTabProps & { result: MultiSplitResponseDto }
   const t = splitCopy(lang);
   const s = COPY[lang].split;
   const names = new Map(parts.map(({part_index: id, name}) => [id, surface ? partName(name, lang) : name]));
-  // Part zero carries every socket. Keep a peg selectable when the torso itself is picked.
-  const peg = selectedPartId && selectedPartId > 0 ? selectedPartId : 1;
-  const report = surface && names.has(0) && names.has(peg) ? reports[peg - 1] : null;
-  const pair = !!report && report.joints.length > 0;
+  const ids = [...names.keys()];
+  const visible = ids.filter(id => !p.hiddenPartIds.includes(id) && (isolatedPart === null || id === isolatedPart));
+  const focus = p.focusedReportIndex ?? null;
+  // Keep the reveal action available even when one side is hidden or isolated.
+  const report = surface ? visibleJoint(reports, visible, selectedPartId, focus)
+    ?? visibleJoint(reports, ids, selectedPartId, focus) : undefined;
+  const reportIndex = report ? reports.indexOf(report) : -1;
   const joints = reports.reduce((n, r) => n + r.joints.length, 0);
   const warnings = [...new Set([...result.warnings, ...reports.flatMap(r => r.warnings)])];
   const blocked = p.splitting || !p.canExport;
@@ -34,14 +38,14 @@ export function SplitReview(p: SplitTabProps & { result: MultiSplitResponseDto }
       </section>
       <section>
         <div className="si-line">
-          <h3>{t.parts(result.part_count)}</h3>
+          <h3>{t.parts(result.part_count)} <small>· {joints} {s.jointsPlaced}</small></h3>
           <IconButton label={t.showAll} onClick={p.onShowAll} disabled={!p.hiddenPartIds.length && isolatedPart === null}><Eye /></IconButton>
         </div>
         <div className="si-list">
           {parts.map(({ part_index: id, color_hex }) => {
             const name = names.get(id)!;
             const solo = isolatedPart === id;
-            const hidden = p.hiddenPartIds.includes(id) || (isolatedPart !== null && !solo);
+            const hidden = !visible.includes(id);
             return <div key={id} className="si-row" data-active={id === selectedPartId}>
               <button className="si-item" aria-pressed={id === selectedPartId} onClick={() => p.onSelectPart(id)}>
                 <Box style={{ color: color_hex ?? undefined }} /><span>{name}</span>
@@ -53,16 +57,29 @@ export function SplitReview(p: SplitTabProps & { result: MultiSplitResponseDto }
         </div>
       </section>
       <section>
-        <div className="si-line"><h3>{t.joint}</h3><small>{joints} {s.jointsPlaced}</small></div>
-        {pair && <>
+        <div className="si-line">
+          <h3>{t.joint}</h3>
+          {surface && reports.length > 1 && <select className="si-connector" aria-label={t.joint} value={reportIndex}
+            onChange={e => p.onFocusJoint(Number(e.target.value))}>
+            {!report && <option value={-1} disabled>{t.choosePair}</option>}
+            {reports.map((_, index) => {
+              const r = visibleJoint(reports, ids, null, index);
+              if (!r) return null;
+              return <option key={index} value={index}>{index + 1}. {names.get(r.peg_part)} ↔ {names.get(r.socket_part)}</option>;
+            })}
+          </select>}
+        </div>
+        {report && <>
           <div className="si-line">
-            <strong>{t.peg}: {names.get(peg)}</strong><span>{t.socket}: {names.get(0)}</span>
+            <strong>{t.peg}: {names.get(report.peg_part)}</strong><span>{t.socket}: {names.get(report.socket_part)}</span>
           </div>
           {report.joints.map(j => <p key={j.id}>
             {j.kind === 'KeyedPeg' || j.kind === 'keyed' ? s.keyed : j.kind === 'TaperedPeg' || j.kind === 'tapered' ? s.tapered : j.kind}
-            {` · R ${splitNumber(j.radius_mm, lang)} mm · ${t.depth} ${splitNumber(j.depth_mm, lang)} mm`}
+            {` · R ${splitNumber(j.radius_mm, lang)} mm`}
+            <br />
+            {`${t.pegLength} ${splitNumber(report.interlock_depth_mm, lang)} mm · ${t.socketDepth} ${splitNumber(j.depth_mm, lang)} mm`}
           </p>)}
-          <button className="si-button" onClick={() => p.onFocusJoint(peg)}><Scan />{t.pair}</button>
+          <button className="si-button" onClick={() => p.onFocusJoint(reportIndex)}><Scan />{t.pair}</button>
           <p>{t.fitNote}</p>
         </>}
         {surface && p.canExport && !!result.assembly_order?.length && <div>
@@ -71,8 +88,8 @@ export function SplitReview(p: SplitTabProps & { result: MultiSplitResponseDto }
         </div>}
         {joints > 0 && <ToggleSwitch label={t.markers} checked={p.showJoints} onChange={p.onShowJoints} />}
         {reports.length > 0 && <details>
-          <summary>{pair ? t.measured : s.verifyTitle}<ChevronDown /></summary>
-          <Measurements reports={pair ? [report] : reports} lang={lang} />
+          <summary>{report ? t.measured : s.verifyTitle}<ChevronDown /></summary>
+          <Measurements reports={report ? [report] : reports} lang={lang} />
         </details>}
         <p className={result.all_watertight ? '' : 'si-warning'}>{result.all_watertight ? s.allWatertight : t.openMesh}</p>
         {warnings.map(w => <p key={w} className="si-warning">{w}</p>)}
@@ -81,7 +98,13 @@ export function SplitReview(p: SplitTabProps & { result: MultiSplitResponseDto }
     </div>
     <footer>
       {!p.canExport && <p role="alert">{t.blocked}</p>}
-      <button className="si-button" onClick={() => p.onToggleSplitView(false)}><ArrowLeft />{t.back}</button>
+      <div className="si-actions si-review-actions">
+        <button className="si-button" onClick={() => p.onToggleSplitView(false)}><ArrowLeft />{t.back}</button>
+        <button className="si-button" onClick={p.onAnalyzeResult} disabled={blocked || p.analyzingResult}
+          aria-busy={p.analyzingResult} title={t.analyzeHint}>
+          <ChartColumn />{p.analyzingResult ? t.analyzing : t.analyze}
+        </button>
+      </div>
       <div className="si-actions">
         <button className="si-button" disabled={blocked} onClick={p.onOpenSolidcraft}><ExternalLink />{s.openSolidcraft}</button>
         <button className="si-button si-primary" disabled={blocked} onClick={p.onExport3mf}><Download />{s.export3mf}</button>

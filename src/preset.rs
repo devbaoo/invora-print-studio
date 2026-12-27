@@ -421,8 +421,25 @@ pub struct CostEstimate {
     pub warnings: Vec<String>,
 }
 
+/// One explanation per decision. Validator diagnostics remain separate.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct PresetNotice {
+    pub code: String,
+    pub kind: String,
+    pub en: String,
+    pub vi: String,
+}
+
+impl PresetNotice {
+    fn new(code: &str, kind: &str, en: impl Into<String>, vi: impl Into<String>) -> Self {
+        Self { code: code.into(), kind: kind.into(), en: en.into(), vi: vi.into() }
+    }
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct GeneratedPresetBundle {
+    #[serde(default)]
+    pub notices: Vec<PresetNotice>,
     pub preset: Map<String, Value>,
     pub preset_json_pretty: String,
     pub effective: EffectiveSummary,
@@ -557,7 +574,7 @@ fn build_companion_checks(
                 "0.032"
             };
             filament_tab.push(format!(
-                "Filament Tab ({}): Set 'support_material_interface_fan_speed = 100%' and 'fan_max_speed = 100%' (Creality stock PLA defaults to 80% / -1, which causes support welding!).",
+                "Filament Tab ({}): Verify the selected profile. Easy-Peel recommends 'support_material_interface_fan_speed = 100%' and 'fan_max_speed = 100%'; the process preset does not control these settings.",
                 material.display_name()
             ));
             filament_tab.push(format!(
@@ -885,6 +902,98 @@ pub fn resolve_support_style(
     (mode, reasons)
 }
 
+/// Explain the final exported values, not stale recommendations from the source
+/// file. In particular, the selected material and manual overrides can change.
+fn add_print_notices(
+    notes: &mut Vec<PresetNotice>,
+    analysis: Option<&AnalysisReport>,
+    req: &PresetRequest,
+    height: f64,
+    values: &BTreeMap<String, String>,
+) {
+    let get = |key: &str| values.get(key).map(String::as_str).unwrap_or("—");
+    let supports = get("enable_support") == "1";
+    if let Some(a) = analysis {
+        if a.mesh_bloat {
+            let (count, res) = (a.triangle_count, get("resolution"));
+            let arcs = get("enable_arc_fitting") == "1";
+            let kind = if arcs && res == "0.012" { "auto" } else { "action" };
+            let (en, vi) = if arcs { ("on", "bật") } else { ("off", "tắt") };
+            notes.push(PresetNotice::new("density", kind,
+                format!("{count} triangles: arc fitting {en}, path resolution {res} mm. This is not layer height."),
+                format!("{count} tam giác: {vi} nội suy cung tròn, độ phân giải đường chạy {res} mm. Đây không phải chiều cao lớp.")));
+        }
+        if a.overhangs.needs_everywhere_support {
+            let area = a.overhangs.overhangs_over_model_mm2;
+            if supports && get("support_on_build_plate_only") == "0" {
+                notes.push(PresetNotice::new("overhang", "auto",
+                    format!("About {area:.0} mm² of steep overhangs above other surfaces. Supports may start on the model as well as the bed."),
+                    format!("Khoảng {area:.0} mm² phần nhô nằm trên bề mặt khác. Cho phép support mọc từ cả mẫu và bàn in.")));
+            } else {
+                notes.push(PresetNotice::new("overhang", "action",
+                    format!("About {area:.0} mm² of steep overhangs above other surfaces. Check support coverage or allow supports on the model."),
+                    format!("Khoảng {area:.0} mm² phần nhô nằm trên bề mặt khác. Kiểm tra vùng cần đỡ hoặc cho phép support mọc trên mẫu.")));
+            }
+        } else if a.overhangs.needs_support && !supports && !notes.iter().any(|n| n.code == "comb") {
+            notes.push(PresetNotice::new("overhang", "action",
+                "Overhangs detected with supports off. Check orientation and the sliced layers.",
+                "Có phần nhô nhưng support đang tắt. Kiểm tra hướng đặt và bản xem trước các lớp in."));
+        }
+        let contact = a.bed_contact_mm2;
+        let small = a.bed_contact_by_body_mm2.iter().filter(|&&area| area < 60.0).count();
+        if a.height_to_contact_ratio >= 8.0 || (a.bbox_mm.z >= 25.0 && (contact < 60.0 || small > 0)) {
+            let (brim, width) = (get("brim_type"), get("brim_width"));
+            let detail = if width == "—" { brim.to_owned() } else { format!("{brim} {width} mm") };
+            notes.push(PresetNotice::new("contact", "action",
+                format!("Estimated area near bed: {contact:.1} mm² in total; {small} parts below 60 mm². Brim: {detail}. Check each orientation and first layer; a brim alone may not hold point contacts."),
+                format!("Tổng diện tích gần bàn ước tính {contact:.1} mm²; {small} phần dưới 60 mm². Viền bám: {detail}. Kiểm tra hướng đặt và lớp đầu từng phần, nhất là chỗ chỉ chạm một điểm.")));
+        }
+        if a.color_analysis.recommend_face_down {
+            notes.push(PresetNotice::new("orientation", "action",
+                "For flat multicolor artwork, check face-down orientation to reduce filament changes.",
+                "Với hình nhiều màu dạng phẳng, thử úp mặt họa tiết để giảm số lần đổi nhựa."));
+        }
+    }
+    if supports && get("support_type") == "tree(auto)" && height >= 80.0 {
+        let style = match get("support_style") {
+            "tree_slim" => "Tree Slim",
+            "organic" => "Tree Organic",
+            "tree_hybrid" => "Tree Hybrid",
+            other => other,
+        };
+        let (branch, brim) = (get("tree_support_branch_diameter"), get("tree_support_brim_width"));
+        notes.push(PresetNotice::new("tree", "auto",
+            format!("{style}: {branch} mm branches and {brim} mm support brim to stabilize tall trees."),
+            format!("{style}: nhánh {branch} mm, viền chân support {brim} mm để cây đỡ cao ít rung hơn.")));
+    }
+    if height >= 120.0 {
+        let speed = get("travel_speed");
+        let accel = get("travel_acceleration");
+        let jerk = get("travel_jerk");
+        notes.push(PresetNotice::new("travel", "auto",
+            format!("Height {height:.1} mm: travel {speed} mm/s, acceleration {accel} mm/s², jerk {jerk} to reduce vibration."),
+            format!("Cao {height:.1} mm: di chuyển không đùn {speed} mm/s, gia tốc {accel} mm/s², jerk {jerk} để giảm rung.")));
+    }
+    let class = req.material.process_class();
+    if supports && class.starts_with("PLA") && req.support_interface_material == SupportInterfaceMaterial::Same {
+        notes.push(PresetNotice::new("cooling", "action",
+            "Check the selected filament’s support interface cooling. Easy-Peel recommends 100% for PLA. Process JSON does not set it; select the matching filament after installation.",
+            "Kiểm tra quạt ở lớp tiếp xúc support trong hồ sơ nhựa. Easy-Peel gợi ý 100% cho PLA. JSON quy trình không đặt quạt; sau khi cài, hãy chọn đúng hồ sơ nhựa."));
+    }
+    match req.material {
+        Material::PlaSilk => notes.push(PresetNotice::new("silk", "action",
+            "Check Silk PLA gloss with a 40–50 mm/s outer wall and 8–10 mm³/s volumetric limit.",
+            "Với PLA Silk, thử tốc độ vách ngoài 40–50 mm/s và giới hạn lưu lượng 8–10 mm³/s để giữ độ bóng.")),
+        Material::Petg | Material::PetgSilk | Material::PetgMatte | Material::PetgCf => notes.push(PresetNotice::new("petg", "action",
+            "Check nozzle temperature, Z-hop and cooling against the PETG spool profile before slicing.",
+            "Đối chiếu nhiệt độ đầu phun, độ nâng Z và quạt với hồ sơ cuộn PETG trước khi cắt lớp.")),
+        Material::Tpu => notes.push(PresetNotice::new("tpu", "action",
+            "Check the TPU flow limit, retraction and support removal before printing.",
+            "Kiểm tra giới hạn lưu lượng, độ rút nhựa và khả năng tháo support khi in TPU.")),
+        _ => {}
+    }
+}
+
 /// Generate a strictly validated SPARKX i7 Creality Print 7.3 Process Preset bundle.
 pub fn generate_process_preset(
     req: &PresetRequest,
@@ -904,10 +1013,7 @@ pub fn generate_process_preset(
         _ => {}
     }
 
-    let mut warnings: Vec<String> = Vec::new();
-    if let Some(a) = analysis {
-        warnings.extend(a.recommendations.warnings.iter().cloned());
-    }
+    let mut notices = Vec::new();
 
     // 1. Archetype
     let archetype = req
@@ -977,16 +1083,14 @@ pub fn generate_process_preset(
     // 6. Support mode, build-plate-only, critical-regions-only
     let (mut support_mode, support_reasons) =
         resolve_support_style(analysis, part_height_mm, req.support_mode);
-    warnings.extend(support_reasons.iter().cloned());
 
     if archetype == Archetype::CombThinTeeth
         && req.support_mode == SupportModeOverride::Auto
         && support_mode != "off"
     {
-        warnings.push(
-            "Comb archetype detected: suppressing auto-support so comb teeth are never scarred. Print flat on XY build plate."
-                .to_string(),
-        );
+        notices.push(PresetNotice::new("comb", "action",
+            "Check the comb lies flat on the bed; automatic supports are off.",
+            "Đặt lược nằm phẳng trên bàn in. Hỗ trợ tự động đang tắt."));
         support_mode = "off".to_string();
     }
 
@@ -1048,25 +1152,23 @@ pub fn generate_process_preset(
         ToggleOverride::Off => false,
         ToggleOverride::On => {
             if matches!(mat_class, "PLA-Silk" | "TPU") {
-                warnings.push(format!(
-                    "Ironing disabled for {mat_class}: ironing turns Silk chalky/matte and drags TPU."
-                ));
+                notices.push(PresetNotice::new("ironing", "auto",
+                    format!("Ironing disabled for {mat_class} to protect the finish."),
+                    format!("Đã tắt là phẳng cho {mat_class} để bảo vệ bề mặt.")));
                 false
             } else if archetype == Archetype::CombThinTeeth {
-                warnings.push(
-                    "Ironing disabled for 'comb-thin-teeth': ironing melts/distorts fine comb tooth tips."
-                        .to_string(),
-                );
+                notices.push(PresetNotice::new("ironing", "auto",
+                    "Ironing disabled to protect fine comb teeth.",
+                    "Đã tắt là phẳng để tránh biến dạng đầu răng lược."));
                 false
             } else {
                 if matches!(
                     archetype,
                     Archetype::FigurineTrophy | Archetype::Charm3d | Archetype::FineDetail
                 ) {
-                    warnings.push(format!(
-                        "Caution: Ironing requested on '{}'. Verify topmost surface is genuinely flat (curved tops produce stair-stepped ironing bands).",
-                        archetype.as_str()
-                    ));
+                    notices.push(PresetNotice::new("ironing", "action",
+                        "Check the top surface is flat before ironing; curved areas can show bands.",
+                        "Kiểm tra mặt trên có phẳng trước khi là. Bề mặt cong có thể bị sọc."));
                 }
                 true
             }
@@ -1090,10 +1192,9 @@ pub fn generate_process_preset(
         ToggleOverride::Off => false,
         ToggleOverride::On => {
             if archetype == Archetype::CombThinTeeth {
-                warnings.push(
-                    "Caution: scarf seam explicitly forced on 'comb-thin-teeth' — can smear narrow comb teeth."
-                        .to_string(),
-                );
+                notices.push(PresetNotice::new("scarf", "action",
+                    "A forced scarf seam can distort narrow teeth. Check the slice preview.",
+                    "Đường nối vát có thể làm biến dạng răng lược nhỏ. Kiểm tra bản xem trước khi cắt lớp."));
             }
             mat_class != "TPU"
         }
@@ -1137,14 +1238,6 @@ pub fn generate_process_preset(
                 | Archetype::FineDetail
                 | Archetype::Charm3d
         );
-    if let Some(a) = analysis {
-        if a.mesh_bloat {
-            warnings.push(format!(
-                "High-density mesh detected ({} triangles): 'enable_arc_fitting' locked ON to smooth arcs and prevent Klipper stutter.",
-                a.triangle_count
-            ));
-        }
-    }
 
     let (def_walls, def_pat, def_dens, def_seam) = match archetype {
         Archetype::FigurineTrophy => (
@@ -1238,10 +1331,9 @@ pub fn generate_process_preset(
                 | Archetype::StructuralBracket
         )
     {
-        warnings.push(format!(
-            "Layer height {lh_str}mm selected for '{}': adds ~35-65% print time with minimal functional gain. Prefer 0.16mm or 0.20mm unless micro-details strictly require {lh_str}mm.",
-            archetype.as_str()
-        ));
+        notices.push(PresetNotice::new("layer", "action",
+            format!("Layers of {lh_str} mm increase print time. Try 0.16 or 0.20 mm if fine details allow."),
+            format!("Lớp {lh_str} mm làm tăng thời gian in. Thử 0,16 hoặc 0,20 mm nếu không cần chi tiết nhỏ.")));
     }
 
     let nozzle_f = req.nozzle.parse::<f64>().unwrap_or(0.4);
@@ -1643,9 +1735,6 @@ pub fn generate_process_preset(
         put("travel_acceleration", "2200");
         put("travel_jerk", "5");
         put("sparse_infill_acceleration", "2000");
-        warnings.push(format!(
-            "Tall bedslinger anti-snap mode ({part_height_mm:.1} mm >= 160 mm): throttled travel (200 mm/s, 2200 mm/s^2, jerk 5) and reinforced lower tree trunks to prevent Y-axis whip breakage."
-        ));
     } else if part_height_mm >= 120.0 {
         inner_acc_val = inner_acc_val.min(2200);
         def_acc_val = def_acc_val.min(2500);
@@ -1653,9 +1742,6 @@ pub fn generate_process_preset(
         put("travel_acceleration", "2800");
         put("travel_jerk", "6");
         put("sparse_infill_acceleration", "2400");
-        warnings.push(format!(
-            "Tall bedslinger stabilization ({part_height_mm:.1} mm >= 120 mm): capped travel accel (2800 mm/s^2) and enabled auto double-wall lower tree trunks."
-        ));
     }
     let inner_acc_str = inner_acc_val.to_string();
     let def_acc_str = def_acc_val.to_string();
@@ -1753,11 +1839,9 @@ pub fn generate_process_preset(
 
         let (top_z, bot_z, iface_layers_top, iface_layers_bot, iface_spacing, bot_iface_spacing, iface_spd, iface_pattern) =
             if is_multi_mat_interface {
-                warnings.push(format!(
-                    "CRITICAL PLA<->PETG INTERFACE WARNING ({mat_class} + {} interface): You MUST set {mat_class}<->{} Flushing Volume to 700-900 mm^3 in Creality Print's Flushing Volumes matrix! Insufficient purge causes catastrophic brittle layer delamination across the part at support-interface heights.",
-                    sup_iface.opp_name(),
-                    sup_iface.opp_name()
-                ));
+                notices.push(PresetNotice::new("purge", "action",
+                    format!("Check flushing volume for {mat_class} ↔ {}: 700-900 mm³ is recommended to reduce weak layers.", sup_iface.opp_name()),
+                    format!("Kiểm tra lượng xả khi đổi {mat_class} ↔ {}: khuyến nghị 700-900 mm³ để hạn chế tách lớp.", sup_iface.opp_name())));
                 if let Some(slot) = req.support_interface_filament_slot {
                     put("support_filament", "0");
                     put("support_interface_filament", &slot.to_string());
@@ -1879,9 +1963,9 @@ pub fn generate_process_preset(
         put("print_sequence", "by object");
         put("enable_prime_tower", "0");
         if part_height_mm > 38.0 {
-            warnings.push(format!(
-                "Part height {part_height_mm:.1}mm approaches/exceeds SPARKX i7 gantry clearance (~40mm) for 'by object' mode! Verify object order/spacing or split onto separate plates."
-            ));
+            notices.push(PresetNotice::new("gantry", "action",
+                format!("Printing by object at {part_height_mm:.1} mm: check gantry clearance, order and spacing or use separate plates."),
+                format!("In từng vật cao {part_height_mm:.1} mm: kiểm tra khoảng hở đầu in, thứ tự và khoảng cách hoặc chia sang nhiều bàn.")));
         }
     } else if color_mode == "z-band"
         && (support_mode == "off" || sup_iface == SupportInterfaceMaterial::Same)
@@ -1913,9 +1997,9 @@ pub fn generate_process_preset(
         }
         if estimated_swaps > 25 {
             let swap_hours = (estimated_swaps as f64 * 95.0) / 3600.0;
-            warnings.push(format!(
-                "HIGH CFS SWAP ALERT: ~{estimated_swaps} swaps will add ~{swap_hours:.1} hr of filament-change overhead! Batch 4-8 copies per plate to amortize purge waste, orient flat artwork face-down, or split into press-fit bodies."
-            ));
+            notices.push(PresetNotice::new("swaps", "action",
+                format!("About {estimated_swaps} CFS swaps add an estimated {swap_hours:.1} h. Batch copies or change orientation to reduce waste."),
+                format!("Khoảng {estimated_swaps} lần đổi nhựa CFS có thể tốn thêm {swap_hours:.1} giờ. In theo lô hoặc đổi hướng để giảm nhựa xả.")));
         }
     }
 
@@ -1923,6 +2007,9 @@ pub fn generate_process_preset(
     for (k, v) in &req.custom_overrides {
         raw.insert(k.trim().to_string(), v.trim().to_string());
     }
+
+    add_print_notices(&mut notices, analysis, req, part_height_mm, &raw);
+    let warnings = notices.iter().map(|n| n.en.clone()).collect();
 
     // Normalize into exact Creality Print 7.3 scalar/vector string types
     let sch = schema();
@@ -1947,7 +2034,6 @@ pub fn generate_process_preset(
     }
 
     let validation = validate_preset(&preset);
-    warnings.extend(validation.warnings.iter().cloned());
 
     let preset_json_pretty = format_preset_json_pretty(&preset)?;
     let ironing_enabled = preset
@@ -1999,6 +2085,7 @@ pub fn generate_process_preset(
         analysis.map(|a| estimate_cost(a, &effective, req.batch_qty, price_per_kg_vnd));
 
     Ok(GeneratedPresetBundle {
+        notices,
         preset,
         preset_json_pretty,
         effective,

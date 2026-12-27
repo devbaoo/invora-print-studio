@@ -47,7 +47,7 @@ pub use solidcraft::{export_and_launch_solidcraft, find_solidcraft, SolidCraftLa
 pub use splitter::{
     arrange_for_plate, cut_from_stroke, cut_from_stroke_classified, cut_from_stroke_classified_parts, split, split_contour_cut, split_multi, split_multi_ex, split_parts, split_plane_only,
     suggest_cuts, ContourCut, CutSpec, JointKind, MultiCutItem,
-    JointSite, MultiSplitPart, MultiSplitResult, SplitMode, SplitParams, SplitReport, SplitResult,
+    JointPair, JointSite, MultiSplitPart, MultiSplitResult, SplitMode, SplitParams, SplitReport, SplitResult,
 };
 pub use validator::{
     schema, validate_filament_preset, validate_preset, validate_preset_json_str, CrealitySchema, ValidationResult,

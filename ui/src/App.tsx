@@ -1,4 +1,6 @@
 import React, { useCallback, useEffect, useMemo, useRef, useState } from "react";
+import { PrintBasis } from './components/PrintBasis';
+import { useLayoutProfile } from './lib/useLayoutProfile';
 import { CanvasTools, ShortcutSearch } from "./components/StudioChrome";
 import { createSplitSession, canExport, cutMode, inspectPair, toggleHidden, sourceStroke, withSourceStroke, leavesDraft, openInitialDocument } from "./lib/splitSession";
 import { getCurrentWebview } from "@tauri-apps/api/webview";
@@ -38,6 +40,7 @@ import {
   revealPath,
   runSlicer,
   savePrices,
+  SplitError,
   splitByColor,
   splitMulti,
   strokeToCut,
@@ -106,7 +109,11 @@ export function App() {
   const [selectedPartId, setSelectedPartId] = useState<number | null>(null);
   const [selectedPointIndex, setSelectedPointIndex] = useState<number | null>(null);
   const [pointDragMm, setPointDragMm] = useState<number | null>(null);
-  const [jointFocusReq, setJointFocusReq] = useState<{partIndex:number;seq:number} | null>(null);
+  const [jointFocusReq, setJointFocusReq] = useState<{reportIndex:number;seq:number} | null>(null);
+  const [splitError, setSplitError] = useState<SplitError | null>(null);
+  const profile = useLayoutProfile();
+  const [sourceJobs] = useState(createSplitSession);
+  const [sourceBusy, setSourceBusy] = useState(false);
   const [pointMoveReq, setPointMoveReq] = useState<{deltaMm:number;seq:number} | null>(null);
   const [showJoints, setShowJoints] = useState(true);
   const [exportSmooth, setExportSmooth] = useState(true);
@@ -167,13 +174,24 @@ export function App() {
   const exportReady = !splitting && !loading && !draftActive && canExport(splitResult,
     resultIsSurface ? cutSpecs.filter(c => c.enabled && c.stroke_kind === 'seam').length : 0);
 
+  const profileTab = activeTab === 'analyze' || activeTab === 'preset' || activeTab === 'cost';
+  const layoutActive = profile.active && profile.input?.result_id === splitResult?.result_id;
+  const layout = layoutActive ? profile.data : undefined;
+  const printReq = layoutActive ? profile.input!.req : req;
+  const printPower = layoutActive ? profile.input!.power : power;
+  const printModel = model && layout ? { ...model, ...layout,
+    analysis: {...layout.analysis, volume_cm3:layout.mesh_summary.volume_cm3},
+    bundle_error:null, slicer_metrics:null } : model;
+  const presetBusy = busyAction || (layoutActive ? !layout : sourceBusy);
   const resetReview = useCallback(() => {
+    setSplitError(null);
+    profile.clear();
     setHiddenPartIds([]);
     setIsolatedPart(null);
     setSelectedPartId(null);
     setJointFocusReq(null);
     setShowJoints(true);
-  }, []);
+  }, [profile.clear]);
   const invalidate = useCallback(() => {
     session.invalidate();
     setSplitResult(null);
@@ -187,7 +205,12 @@ export function App() {
     setSelectedCutId(id);
     setSelectedPointIndex(null);
   }, []);
+  const selectPart = useCallback((id:number|null) => {
+    setJointFocusReq(null);
+    setSelectedPartId(id);
+  }, []);
   const togglePart = useCallback((id: number) => {
+    setJointFocusReq(null);
     setIsolatedPart(null);
     setHiddenPartIds(ids => toggleHidden(ids, id, isolatedPart));
   }, [isolatedPart]);
@@ -203,16 +226,17 @@ export function App() {
     setJointFocusReq(null);
     requestView('fit');
   };
-  const focusJoint = (partIndex: number) => {
-    if (!resultIsSurface || !splitResult) return;
-    const rest = inspectPair(splitResult.preview_parts.map(p => p.part_index), partIndex);
+  const focusJoint = (reportIndex: number) => {
+    const pair = splitResult?.reports[reportIndex];
+    if (!resultIsSurface || !splitResult || pair?.peg_part == null) return;
+    const rest = inspectPair(splitResult.preview_parts.map(p => p.part_index), pair);
     if (!rest) return;
-    setSelectedPartId(partIndex);
+    setSelectedPartId(pair.peg_part);
     setHiddenPartIds(rest);
     setIsolatedPart(null);
     setShowJoints(true);
     setExplodeMm(mm => Math.max(mm, 18));
-    setJointFocusReq(req => ({partIndex, seq: (req?.seq ?? 0) + 1}));
+    setJointFocusReq(req => ({reportIndex, seq: (req?.seq ?? 0) + 1}));
   };
 
   // Single entry point for every cutSpecs mutation so Undo covers all of them.
@@ -252,6 +276,20 @@ export function App() {
     setActiveTab(tab);
     setCollapsed(false);
   }, [leavingDraft]);
+
+  const selectBasis = (useSplit: boolean) => {
+    if (!useSplit) { profile.useSource(); return; }
+    if (splitResult && exportReady) profile.select({result_id:splitResult.result_id, req, power, smooth:!resultIsSurface && exportSmooth});
+  };
+  const reportFailure = useCallback((error:unknown) => {
+    if (!(error instanceof SplitError)) { pushToast('err', String(error)); return; }
+    setSplitError(error);
+    setCollapsed(false);
+    if (error.cutIds.length) {
+      selectCut(error.cutIds[0]);
+      setHiddenCutIds(ids => ids.filter(id => !error.cutIds.includes(id)));
+    }
+  }, [selectCut, pushToast]);
 
   // Apply light/dark class on <html>
   useEffect(() => {
@@ -302,6 +340,8 @@ export function App() {
     async (filePath: string) => {
       if (leavingDraft('open')) return;
       const current = loads.start();
+      sourceJobs.invalidate();
+      setSourceBusy(false);
       setLoading(true);
       invalidate();
       setModel(null);
@@ -337,7 +377,7 @@ export function App() {
         if (current()) setLoading(false);
       }
     },
-    [req, power, lang, pushToast, loads, invalidate, syncHistory, leavingDraft],
+    [req, power, lang, pushToast, loads, invalidate, syncHistory, leavingDraft, sourceJobs],
   );
 
   // Windows Open With: run once, including development StrictMode effect replay.
@@ -381,48 +421,39 @@ export function App() {
     }
   }, [handleOpenPath, leavingDraft]);
 
-  // Regenerate preset & cost when preset request changes
-  const handleUpdateReq = useCallback(
-    async (patch: Partial<PresetRequest>) => {
-      const next = { ...req, ...patch };
-      setReq(next);
-      if (!model) return;
-      try {
-        if (model.is_3mf) {
-          const [bundle, cost] = await generatePreset(next, power);
-          setModel((prev) => (prev ? { ...prev, bundle, bundle_error: null, cost } : prev));
-        } else {
-          const cost = await computeCost(next, power, null);
-          setModel((prev) => (prev ? { ...prev, cost } : prev));
-        }
-      } catch (err) {
-        setModel((prev) => (prev ? { ...prev, bundle_error: String(err) } : prev));
-      }
-    },
-    [req, model, power],
-  );
-
-  // Recalculate cost when power settings change
-  const handleUpdatePower = useCallback(
-    async (patch: Partial<PowerSettings>) => {
-      const next = { ...power, ...patch };
-      setPower(next);
-      if (!model) return;
-      try {
-        const cost = await computeCost(req, next, null);
-        setModel((prev) => (prev ? { ...prev, cost } : prev));
-      } catch (err) {
-        pushToast("err", String(err));
-      }
-    },
-    [power, model, req, pushToast],
-  );
+  const updateSource = async (settings:PresetRequest, watts:PowerSettings) => {
+    if (!model) return;
+    const current = sourceJobs.start();
+    setSourceBusy(true);
+    try {
+      const [bundle,cost] = model.is_3mf ? await generatePreset(settings,watts)
+        : [null, await computeCost(settings,watts,null)] as const;
+      if (current()) setModel(prev => prev ? {...prev, bundle, bundle_error:null, cost} : prev);
+    } catch (err) {
+      if (current()) setModel(prev => prev ? {...prev, bundle:null, bundle_error:String(err)} : prev);
+    } finally {
+      if (current()) setSourceBusy(false);
+    }
+  };
+  const handleUpdateReq = (patch:Partial<PresetRequest>) => {
+    const next = {...printReq,...patch};
+    if (layoutActive) { profile.update({req:next}); return; }
+    setReq(next);
+    void updateSource(next,power);
+  };
+  const handleUpdatePower = (patch:Partial<PowerSettings>) => {
+    const next = {...printPower,...patch};
+    if (layoutActive) { profile.update({power:next}); return; }
+    setPower(next);
+    void updateSource(req,next);
+  };
 
   const handleInstallPreset = useCallback(
     async (includeFilament: boolean) => {
+      if (presetBusy || !printModel?.bundle?.validation.valid) return;
       setBusyAction(true);
       try {
-        const res = await installPreset(req, includeFilament, true);
+        const res = await installPreset(printReq, includeFilament, true, layout?.result_id);
         pushToast("ok", res.message);
       } catch (err) {
         pushToast("err", String(err));
@@ -430,20 +461,21 @@ export function App() {
         setBusyAction(false);
       }
     },
-    [req, pushToast],
+    [printReq, layout, presetBusy, printModel, pushToast],
   );
 
   const handleExportPreset = useCallback(async () => {
+    if (presetBusy || !printModel?.bundle?.validation.valid) return;
     setBusyAction(true);
     try {
-      const res = await exportPreset(req, true, null, true);
+      const res = await exportPreset(printReq, true, null, true, layout?.result_id);
       pushToast("ok", res.message);
     } catch (err) {
       pushToast("err", String(err));
     } finally {
       setBusyAction(false);
     }
-  }, [req, pushToast]);
+  }, [printReq, layout, presetBusy, printModel, pushToast]);
 
   const handlePickCutPoint = useCallback(
     (p: [number, number, number], n?: [number, number, number]) => {
@@ -562,7 +594,7 @@ export function App() {
       if (splitting) return false;
       const current = session.start();
       try {
-        const spec = await strokeToCut(points, normals, viewDir, closedContour, surface);
+        const spec = await strokeToCut(points, normals, viewDir, closedContour, surface, lang);
         if (!current()) return false;
         const id = cutSeq.current++;
         mutateCuts((prev) => [
@@ -586,11 +618,11 @@ export function App() {
         if (surface) setTool('orbit');
         return true;
       } catch (err) {
-        if (current()) pushToast("err", String(err));
+        if (current()) reportFailure(err);
         return false;
       }
     },
-    [lang, splitParams, mutateCuts, pushToast, selectCut, tool, session, splitting],
+    [lang, splitParams, mutateCuts, reportFailure, selectCut, tool, session, splitting],
   );
 
   const handleBrushTooShort = useCallback(() => {
@@ -642,12 +674,13 @@ export function App() {
         min_wall: splitParams.min_wall,
         arrange_plate: splitParams.arrange_plate,
         small_patch_policy: smallPatchPolicy,
-      }) : await splitMulti(cuts, splitParams.arrange_plate);
+      }) : await splitMulti(cuts, splitParams.arrange_plate, lang);
       if (!current()) return;
       const index = cuts.findIndex(c => c.id === isolateCutId);
-      if (surface && index >= 0) {
-        setIsolatedPart(index + 1);
-        setSelectedPartId(index + 1);
+      const owner = res.reports[index]?.peg_part;
+      if (surface && owner != null) {
+        setIsolatedPart(owner);
+        setSelectedPartId(owner);
       }
       setResultIsSurface(surface);
       setSplitResult(res);
@@ -656,7 +689,7 @@ export function App() {
       setExplodeMm(surface ? 30 : splitParams.arrange_plate ? 0 : 18);
       if (!canExport(res, surface ? cuts.length : 0)) pushToast('err', t.workspace.blocked);
     } catch (err) {
-      if (current()) pushToast('err', String(err));
+      if (current()) reportFailure(err);
     } finally {
       if (current()) setSplitting(false);
     }
@@ -764,7 +797,7 @@ export function App() {
           setSelectedCutId(null);
           break;
         case "escape":
-          if (reviewing) { setSelectedPartId(null); setIsolatedPart(null); setHiddenPartIds([]); }
+          if (reviewing) { selectPart(null); setIsolatedPart(null); setHiddenPartIds([]); }
           else if (selectedPointIndex !== null) setSelectedPointIndex(null);
           else if (!brushActive) { setTool('orbit'); selectCut(null); }
           break;
@@ -783,7 +816,7 @@ export function App() {
     splitResult,
     selectedCutId,
     brushDraft, drawing, draftActive, searchOpen, reviewing, selectedPartId, selectedPointIndex,
-    togglePart, toggleCut, selectCut, navigate,
+    togglePart, toggleCut, selectCut, selectPart, navigate,
     lang,
     handleBrowse,
     handleExportSplit,
@@ -795,10 +828,12 @@ export function App() {
   ]);
 
   const handleRunSlicer = useCallback(async () => {
-    if (!model) return;
+    if (!model || layoutActive || sourceBusy) return;
+    const current = sourceJobs.current();
     setSlicing(true);
     try {
       const [metrics, cost] = await runSlicer(req, power);
+      if (!current()) return;
       setModel((prev) => (prev ? { ...prev, slicer_metrics: metrics, cost } : prev));
       pushToast("ok", COPY[lang].toast.slicerDone);
     } catch (err) {
@@ -806,24 +841,26 @@ export function App() {
     } finally {
       setSlicing(false);
     }
-  }, [model, req, power, lang, pushToast]);
+  }, [model, req, power, lang, pushToast, layoutActive, sourceBusy, sourceJobs]);
 
   const handleSavePrices = useCallback(
     async (prices: Record<string, number>) => {
+      const current = sourceJobs.current();
       try {
         const res = await savePrices(prices);
         pushToast("ok", res.message);
         const refreshedEnv = await getEnvironment();
         setEnv(refreshedEnv);
-        if (model) {
+        profile.update({});
+        if (model && current()) {
           const cost = await computeCost(req, power, null);
-          setModel((prev) => (prev ? { ...prev, cost } : prev));
+          if (current()) setModel((prev) => (prev ? { ...prev, cost } : prev));
         }
       } catch (err) {
         pushToast("err", String(err));
       }
     },
-    [model, req, power, pushToast],
+    [model, req, power, pushToast, profile.update, sourceJobs],
   );
 
   const tabItems: { id: WorkflowTab; label: string; icon: React.ReactNode }[] = [
@@ -876,7 +913,9 @@ export function App() {
         <Viewport3D
           parts={model?.preview_parts ?? []}
           splitParts={splitResult?.preview_parts ?? null}
-          showSplit={reviewing}
+          showSplit={reviewing || (profileTab && layoutActive)}
+          splitError={splitError}
+          onClearSplitError={() => setSplitError(null)}
           onToggleSplitView={setShowSplitView}
           splitActive={splitActive}
           resultIsSurface={resultIsSurface}
@@ -886,15 +925,15 @@ export function App() {
           selectedPointIndex={selectedPointIndex}
           onSelectPoint={setSelectedPointIndex}
           selectedPartId={reviewing ? selectedPartId : null}
-          onSelectPart={setSelectedPartId}
+          onSelectPart={selectPart}
           isolatedPart={reviewing ? isolatedPart : null}
-          onIsolatePart={setIsolatedPart}
+          onIsolatePart={id => { setJointFocusReq(null); setIsolatedPart(id); }}
           showJoints={reviewing && showJoints}
           jointFocusReq={reviewing ? jointFocusReq : null}
           pointMoveReq={pointMoveReq}
           onPointDragMm={setPointDragMm}
           joints={joints}
-          explodeMm={explodeMm}
+          explodeMm={reviewing ? explodeMm : 0}
           onExplodeChange={setExplodeMm}
           cutPlaneZ={null}
           cutSpecs={activeTab === "split" ? cutSpecs : []}
@@ -1001,6 +1040,8 @@ export function App() {
             type="button" onClick={() => setCollapsed(false)}><PanelRightOpen size={18}/></button>
         ) : <aside className={`studio-inspector${splitActive ? ' inspector-split' : ''}`}>
           <div className={splitActive ? 'flex flex-1 flex-col min-h-0' : 'flex-1 overflow-y-auto studio-scroll p-4'}>
+            {model && profileTab && splitResult && exportReady && <PrintBasis lang={lang} active={layoutActive}
+              data={layout} busy={profile.busy} error={profile.error} onRetry={() => profile.update({})} onSelect={selectBasis}/>}
             {activeTab === "install" ? (
               <InstallTab
                 env={env}
@@ -1059,16 +1100,17 @@ export function App() {
                 )}
               </div>
             ) : activeTab === "analyze" ? (
-              <AnalyzeTab model={model} lang={lang} onNavigate={navigate} />
+              layoutActive && !layout ? null : <AnalyzeTab model={printModel!} lang={lang} onNavigate={navigate} />
             ) : activeTab === "preset" ? (
               <PresetTab
-                req={req}
-                bundle={model.bundle}
-                bundleError={model.bundle_error}
+                key={layoutActive ? profile.input?.result_id : 'source'}
+                req={printReq}
+                bundle={layoutActive ? layout?.bundle ?? null : model.bundle}
+                bundleError={layoutActive ? null : model.bundle_error}
                 catalog={env?.catalog ?? []}
                 crealityInstalled={env?.creality.installed ?? false}
                 lang={lang}
-                busy={busyAction}
+                busy={presetBusy}
                 onUpdateReq={(p) => void handleUpdateReq(p)}
                 onInstall={(inc) => void handleInstallPreset(inc)}
                 onExport={() => void handleExportPreset()}
@@ -1083,6 +1125,10 @@ export function App() {
                 canUndo={cutHistory.length > 0}
                 result={splitResult}
                 splitting={splitting}
+                splitError={splitError}
+                focusedReportIndex={jointFocusReq?.reportIndex ?? null}
+                analyzingResult={profile.busy}
+                onAnalyzeResult={() => { selectBasis(true); navigate('preset'); }}
                 colorCount={model.color_count}
                 smallPatchPolicy={smallPatchPolicy}
                 onChangeSmallPatchPolicy={policy => { invalidate(); setSmallPatchPolicy(policy); }}
@@ -1106,13 +1152,13 @@ export function App() {
                 onIsolatePart={id => {
                   setIsolatedPart(id);
                   setHiddenPartIds([]);
-                  setSelectedPartId(id);
+                  selectPart(id);
                   requestView('fit');
                 }}
                 hiddenPartIds={hiddenPartIds}
                 onTogglePartVisibility={togglePart}
                 selectedPartId={selectedPartId}
-                onSelectPart={setSelectedPartId}
+                onSelectPart={selectPart}
                 onFocusJoint={focusJoint}
                 showJoints={showJoints}
                 onShowJoints={setShowJoints}
@@ -1137,15 +1183,17 @@ export function App() {
                 }}
                 onRunMultiSplit={id => void runPreview(false, id)}
                 exportSmooth={exportSmooth}
-                onChangeExportSmooth={setExportSmooth}
+                onChangeExportSmooth={v => { profile.clear(); setExportSmooth(v); }}
                 onExport3mf={() => void handleExportSplit(false)}
                 onOpenSolidcraft={() => void handleExportSplit(true)}
               />
             ) : (
               <CostTab
-                cost={model.cost}
-                req={req}
-                power={power}
+                splitBasis={layoutActive}
+                refreshing={layoutActive ? !layout : sourceBusy}
+                cost={printModel!.cost}
+                req={printReq}
+                power={printPower}
                 catalog={env?.catalog ?? []}
                 evnEffective={env?.evn_effective ?? ""}
                 slicerName={env?.slicer_name ?? null}
@@ -1162,12 +1210,12 @@ export function App() {
       </main>
       <footer className="studio-footer">
         <span className="mouse-hints"><Mouse size={15}/>{t.viewport.hint}</span>
-        {model && <>
-          <span className="triangle-label">{model.mesh_summary.total_triangles.toLocaleString(lang)} {t.analyze.triangles.toLowerCase()}</span>
-          <span className="height-label">{t.workspace.height} {modelHeightMm?.toLocaleString(lang, {maximumFractionDigits: 2})} mm</span>
+        {model && !(profileTab && layoutActive && !layout) && <>
+          <span className="triangle-label">{(profileTab && layout ? layout.mesh_summary.total_triangles : model.mesh_summary.total_triangles).toLocaleString(lang)} {t.analyze.triangles.toLowerCase()}</span>
+          {!(profileTab && layoutActive) && <span className="height-label">{t.workspace.height} {modelHeightMm?.toLocaleString(lang, {maximumFractionDigits: 2})} mm</span>}
         </>}
         <span className="printer-label"><Printer size={15}/>{req.printer} · {req.nozzle} mm</span>
-        <span>{!isTauriRuntime() ? t.workspace.demo : reviewing ? t.workspace.preview : model ? t.workspace.original : t.noFile}</span>
+        <span>{!isTauriRuntime() ? t.workspace.demo : reviewing ? t.workspace.preview : profileTab && layoutActive ? t.preset.assembly : model ? t.workspace.original : t.noFile}</span>
       </footer>
       {searchOpen && <ShortcutSearch lang={lang} onClose={() => setSearchOpen(false)}/>}
       <ToastStack

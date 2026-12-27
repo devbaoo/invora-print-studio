@@ -1,7 +1,7 @@
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
 import type { CutSpecDto, MultiSplitResponseDto } from '../src/lib/types.ts';
-import { createSplitSession, canExport, cutMode, inspectPair, toggleHidden, withSourceStroke, sourceStroke, leavesDraft, openInitialDocument } from '../src/lib/splitSession.ts';
+import { createSplitSession, canExport, cutMode, inspectPair, toggleHidden, withSourceStroke, sourceStroke, leavesDraft, openInitialDocument, readLayout, matchesBasis } from '../src/lib/splitSession.ts';
 
 const seam: CutSpecDto = {
   id: 2, label: 'Neck', enabled: true, origin: [0, 0, 0], normal: [0, 0, 1], radius_mm: null,
@@ -12,7 +12,8 @@ const plane: CutSpecDto = { ...seam, id: 3, stroke_kind: undefined, closed_conto
 const result = {
   result_id: 7, part_count: 2, all_watertight: true,
   preview_parts: [{part_index: 0}, {part_index: 1}],
-  reports: [{ watertight_a: true, watertight_b: true, min_wall_ok: true,
+  assembly_order: [1],
+  reports: [{ socket_part: 0, peg_part: 1, watertight_a: true, watertight_b: true, min_wall_ok: true,
     joints: [{id: 0, depth_mm: 4, radius_mm: 2}], interlock_depth_mm: 4 }],
 } as MultiSplitResponseDto;
 
@@ -51,6 +52,26 @@ test('Open With ignores an empty path, duplicate mount, or user opening another 
   assert.deepEqual(opened,['figure.3mf']);
 });
 
+test('only the current split analysis can replace the displayed profile', async () => {
+  const gate = createSplitSession();
+  const late = readLayout(gate,result,async () => ({result_id:7,cost:20}));
+  const next = readLayout(gate,result,async () => ({result_id:7,cost:30}));
+  assert.equal(await late,null);
+  assert.equal((await next)?.cost,30);
+  const stale = readLayout(gate,result,async () => {throw Error('cancelled job');});
+  gate.invalidate();
+  assert.equal(await stale,null);
+  assert.equal(await readLayout(gate,result,async () => ({result_id:8})),null);
+});
+
+test('split preset changes invalidate cached geometry only when required', () => {
+  const basis={result_id:7,smooth:false,req:{material:'Pla',nozzle:'0.4',archetype_override:null,layer_height:'Auto'}};
+  assert.equal(matchesBasis(basis,{...basis,req:{...basis.req,layer_height:'Lh008'}}),true);
+  for (const change of [{smooth:true},{result_id:9},{req:{...basis.req,material:'Petg'}},{req:{...basis.req,nozzle:'0.6'}},{req:{...basis.req,archetype_override:'figure'}}]) {
+    assert.equal(matchesBasis(basis,{...basis,...change}),false);
+  }
+});
+
 test('late preview and delayed Save As cannot publish after a new edit or newer job', () => {
   const session = createSplitSession();
   const first = session.start();
@@ -82,11 +103,27 @@ test('a closed mesh without both halves of every joint cannot authorize a seam e
   assert.equal(canExport({...result,reports:[]}, 0), true, 'legacy/color workflows do not require a keyed seam');
 });
 
-test('joint close-up uses part indices, including socket zero, even in a reordered list', () => {
-  assert.deepEqual(inspectPair([3,1,0,2],2), [3,1]);
-  assert.equal(inspectPair([0,1],3), null);
-  assert.equal(inspectPair([1,2],2), null);
-  assert.equal(inspectPair([0,1],0), null);
+test('five joints plus waist transfer owner and require a complete, ordered assembly tree', () => {
+  const edges = [[6,1],[6,2],[6,3],[0,4],[0,5],[0,6]];
+  const full = {...result, part_count:7, assembly_order:[6,1,2,3,4,5],
+    preview_parts:[6,1,2,0,5,3,4].map(part_index=>({...result.preview_parts[0],part_index})),
+    reports:edges.map(([socket_part,peg_part])=>({...result.reports[0],socket_part,peg_part})),
+  };
+  assert.equal(canExport(full,6),true);
+  assert.equal(canExport({...full,assembly_order:[1,2,3,4,5,6]},6),false,'upper torso must exist before head');
+  assert.equal(canExport({...full,assembly_order:[6,1,2,3,4,4]},6),false);
+  for (const patch of [{socket_part:7},{socket_part:1},{peg_part:undefined},{peg_part:2}]) {
+    assert.equal(canExport({...full,reports:[{...full.reports[0],...patch},...full.reports.slice(1)]},6),false);
+  }
+  assert.equal(canExport({...full,reports:full.reports.map(r=>({...r,socket_part:r.peg_part,peg_part:r.socket_part}))},6),true);
+});
+
+test('joint close-up uses the two actual owners including peg zero and reordered limbs', () => {
+  assert.deepEqual(inspectPair([3,1,0,2],{socket_part:1,peg_part:2}), [3,0]);
+  assert.deepEqual(inspectPair([3,1,0,2],{socket_part:2,peg_part:0}), [3,1]);
+  assert.equal(inspectPair([0,1],{socket_part:0,peg_part:3}), null);
+  assert.equal(inspectPair([1,2],{socket_part:2,peg_part:2}), null);
+  assert.equal(inspectPair([0,1],{}), null);
   assert.deepEqual(toggleHidden([3,1], 1), [3]);
   assert.deepEqual(toggleHidden([3], 0), [3,0]);
   assert.deepEqual(toggleHidden([], 2, 1), [], 'showing a part hidden by solo leaves solo mode and shows that part');

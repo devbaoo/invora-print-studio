@@ -52,3 +52,25 @@ test('fit includes the exploded geometry even on narrow canvases', () => {
   }
   assert.deepEqual(target.toArray(),[-10,150,12]);
 });
+
+test('joint focus fits both shifted ends and looks across the insertion direction even when parallel with front',()=>{
+  const {camera,target}=setup();
+  const socket=point(25,120,-19),peg=point(25,120,21);
+  nav.frameJoint(camera,target,socket,peg,point(0,0,1),point(0,0,1),3);
+  assert.deepEqual(target.toArray(),[25,120,1]);
+  const a=socket.clone().project(camera),b=peg.clone().project(camera);
+  assert.ok(a.distanceTo(b)>0.5);
+  for(const p of [a,b]) assert.ok(Math.max(Math.abs(p.x),Math.abs(p.y),Math.abs(p.z))<1);
+});
+
+test('expanding a second-level head joint keeps extremities on screen at the current angle',()=>{
+  const {camera,target}=setup();
+  nav.frame(camera,target,new Box3(point(-50,0,-30),point(50,249,30)),point(.3,.12,1));
+  const direction=camera.getWorldDirection(new Vector3());
+  const box=new Box3(point(-150,-90,-30),point(150,443,61));
+  const high=box.max.clone();
+  assert.ok(high.clone().project(camera).y>1);
+  nav.frameExploded(camera,target,box);
+  assert.ok(high.project(camera).y<1);
+  assert.ok(direction.distanceTo(camera.getWorldDirection(new Vector3()))<1e-6);
+});

@@ -1371,12 +1371,21 @@ pub struct CutSpec {
 #[derive(Clone, Debug)]
 pub struct MultiSplitPart {
     pub part: PartMesh,
-    /// Unit direction to offset this part during 3D explode preview.
+    /// Offset per millimeter of explosion, cumulative along a surface joint tree.
     pub explode_dir: Vec3,
+}
+
+/// Final endpoints of a surface joint, indexed into the assembled parts array.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct JointPair {
+    pub socket_part: usize,
+    pub peg_part: usize,
 }
 
 #[derive(Clone, Debug)]
 pub struct MultiSplitResult {
+    /// Surface mode only, one pair per report, in enabled cut order.
+    pub joint_pairs: Vec<JointPair>,
     /// Part indices in a tested insertion sequence (surface mode only).
     pub assembly_order: Vec<usize>,
     pub parts: Vec<MultiSplitPart>,
@@ -1705,7 +1714,7 @@ pub fn split_multi_ex(parts: &[PartMesh], items: &[MultiCutItem], arrange_plate:
         }
     }
     let all_watertight = reports.iter().all(|r| r.watertight_a && r.watertight_b) && out.iter().all(|p| p.part.mesh.is_watertight());
-    Ok(MultiSplitResult { parts: out, reports, all_watertight, warnings, assembly_order: Vec::new() })
+    Ok(MultiSplitResult { parts: out, reports, all_watertight, warnings, assembly_order: Vec::new(), joint_pairs: Vec::new() })
 }
 
 /// Propose 1-6 joint cuts (neck, arms, legs, pedestal/waist, in that priority): angled neck, lateral/hanging limbs, else the roomiest mid-height slice.

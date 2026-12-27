@@ -190,6 +190,11 @@ export interface MeshSummaryDto {
 }
 
 export interface AnalysisReport {
+  body_count?: number;
+  bed_contact_mm2?: number;
+  bed_contact_ratio?: number;
+  bed_contact_by_body_mm2?: number[];
+  footprint_area_mm2?: number;
   bbox_mm: {
     x?: number;
     y?: number;
@@ -216,6 +221,8 @@ export interface AnalysisReport {
     true_overhang_45_55_mm2?: number;
     true_overhang_55_65_mm2?: number;
     true_overhang_65_plus_mm2?: number;
+    overhangs_over_model_mm2?: number;
+    overhangs_over_plate_mm2?: number;
     needs_support: boolean;
   };
   color_analysis?: {
@@ -266,7 +273,15 @@ export interface ValidationResult {
   warnings: string[];
 }
 
+export interface PresetNotice {
+  code: string;
+  kind: 'auto' | 'action';
+  en: string;
+  vi: string;
+}
+
 export interface GeneratedPresetBundle {
+  notices?: PresetNotice[];
   preset: Record<string, unknown>;
   preset_json_pretty: string;
   effective: EffectiveSummary;
@@ -309,6 +324,21 @@ export interface LoadModelResponse {
   color_count?: number;
 }
 
+export interface SplitAnalysisDto {
+  result_id: number;
+  analysis: AnalysisReport;
+  mesh_summary: MeshSummaryDto;
+  bundle: GeneratedPresetBundle;
+  cost: CostBreakdown;
+  arranged: boolean;
+  smooth: boolean;
+  joint_count: number;
+  min_wall_mm: number | null;
+  min_engagement_mm: number | null;
+  /** Nominal peg base diameter, not the narrowest section of a keyed profile. */
+  min_peg_diameter_mm: number | null;
+}
+
 export interface SplitRequestDto {
   mode: "auto" | "manual_z";
   z_mm: number;
@@ -330,6 +360,9 @@ export interface JointSiteDto {
 }
 
 export interface SplitReportDto {
+  /** Final owners of the receiving socket and projecting peg for this seam. */
+  socket_part?: number;
+  peg_part?: number;
   plane_origin: [number, number, number];
   plane_normal: [number, number, number];
   cap_area_mm2: number;

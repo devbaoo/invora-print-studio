@@ -621,14 +621,22 @@ pub fn arrange_surface_parts(result: &mut MultiSplitResult, build: [f32; 3]) -> 
     {
         return Err("Invalid bed or assembly".into());
     }
+    if result.joint_pairs.len() != result.reports.len() {
+        return Err("Missing surface joint ownership".into());
+    }
     let mut poses = vec![];
     let mut order = vec![];
     for (i, p) in result.parts.iter().enumerate() {
-        let rot = if i > 0 {
-            Quat::from_rotation_arc(-result.reports[i - 1].plane_normal, Vec3::Z)
-        } else {
-            Quat::IDENTITY
-        };
+        // Splitting a child can transfer the old peg elsewhere. Look up the
+        // actual owner's outward peg axis, not the cut that first created it.
+        let rot = result
+            .joint_pairs
+            .iter()
+            .zip(&result.reports)
+            .find(|(pair, _)| pair.peg_part == i)
+            .map_or(Quat::IDENTITY, |(_, r)| {
+                Quat::from_rotation_arc(-r.plane_normal, Vec3::Z)
+            });
         let (lo, hi) = p.part.mesh.v.iter().map(|&q| rot * q).fold(
             (Vec3::splat(f32::MAX), Vec3::splat(f32::MIN)),
             |(l, h), q| (l.min(q), h.max(q)),
@@ -664,6 +672,98 @@ pub fn arrange_surface_parts(result: &mut MultiSplitResult, build: [f32; 3]) -> 
     Ok(())
 }
 
+// Bounds are only a cheap rejection. In source coordinates every knot must
+// match the same ordered rim on exactly one of the current solids.
+fn resolve_owner(
+    parts: &[MultiSplitPart],
+    s: &SurfaceSeam,
+) -> Result<(usize, Mesh, Mesh, Vec<u32>), String> {
+    let mut found = None;
+    let mut detail = "Loop spans multiple parts or no longer lies on the source skin".to_string();
+    for (index, part) in parts.iter().enumerate() {
+        let mesh = &part.part.mesh;
+        let Some((lo, hi)) = mesh.bbox() else {
+            continue;
+        };
+        if s.points.iter().any(|p| p.clamp(lo, hi).distance(*p) > 0.35) {
+            continue;
+        }
+        match resolve(mesh, s) {
+            Ok((a, b, rim)) => {
+                if found.is_some() {
+                    return Err("Ambiguous loop on more than one part".into());
+                }
+                found = Some((index, a, b, rim));
+            }
+            Err(e) => detail = e,
+        }
+    }
+    found.ok_or(detail)
+}
+
+fn assembly_error(error: &str, ids: &[usize]) -> String {
+    let mut fields = error.splitn(4, ':');
+    if fields.next() == Some("joint") {
+        let index = fields.next().and_then(|x| x.parse::<usize>().ok());
+        // A blocking part can own several pegs or none; only the moving
+        // joint's index identifies a particular seam unambiguously.
+        let _blocked_part = fields.next();
+        if let Some(i) = index.filter(|&i| i < ids.len()) {
+            return format!(
+                "seam:{}:assembly:{}",
+                ids[i],
+                fields.next().unwrap_or(error)
+            );
+        }
+    }
+    format!(
+        "seam:{}:assembly:{error}",
+        ids.iter()
+            .map(usize::to_string)
+            .collect::<Vec<_>>()
+            .join(",")
+    )
+}
+
+// Traverse the verified insertion order. A child can own either end of a
+// joint. Its translation must include the whole parent's translation.
+fn apply_tree(parts: &mut [MultiSplitPart], joints: &[(usize, usize, Vec3)], order: &[usize]) {
+    let mut placed = vec![false; parts.len()];
+    placed[0] = true;
+    for &child in order {
+        for &(a, b, n) in joints {
+            if child == b && placed[a] {
+                parts[b].explode_dir = parts[a].explode_dir + n;
+                break;
+            }
+            if child == a && placed[b] {
+                parts[a].explode_dir = parts[b].explode_dir - n;
+                break;
+            }
+        }
+        placed[child] = true;
+    }
+    let owner = |names: &[&str]| {
+        joints
+            .iter()
+            .find(|&&(_, b, _)| names.contains(&parts[b].part.name.as_str()))
+            .map(|j| j.0)
+    };
+    if let (Some(top), Some(bottom)) = (
+        owner(&["Right arm", "Left arm", "Head"]),
+        owner(&["Right leg", "Left leg"]),
+    ) {
+        if top != bottom
+            && joints
+                .iter()
+                .any(|&(a, b, _)| (a == top && b == bottom) || (a == bottom && b == top))
+        {
+            parts[top].part.name = "Upper torso".into();
+            parts[bottom].part.name = "Lower torso".into();
+        }
+    }
+}
+
 pub(crate) fn split_seams(
     parts: &[PartMesh],
     items: &[MultiCutItem],
@@ -676,37 +776,79 @@ pub(crate) fn split_seams(
     if !source.mesh.is_watertight() || source.mesh.volume_mm3() <= 0. {
         return Err("Repair or orient the solid before cutting seams".into());
     }
-    let mut torso = source.mesh.clone();
-    let mut reports = vec![];
-    let mut detached = vec![];
-    let mut protected = HashSet::new();
-    let mut guards = vec![];
-    let key = |v: Vec3| v.to_array().map(f32::to_bits);
-    for item in items {
+    let mut pieces = vec![MultiSplitPart {
+        part: PartMesh {
+            name: "Torso".into(),
+            mesh: source.mesh.clone(),
+        },
+        explode_dir: Vec3::ZERO,
+    }];
+    let mut reports: Vec<SplitReport> = vec![];
+    let mut pairs: Vec<JointPair> = vec![];
+    let mut guards: Vec<crate::seam_seat::JointGuard> = vec![];
+    let mut ids = vec![];
+    for (index, item) in items.iter().enumerate() {
         let MultiCutItem::Seam(s) = item else {
             return Err("Do not mix surfaces with plane or patch cuts".into());
         };
         let mut spec = s.spec.clone();
+        let context = |code: &str, detail: &str| format!("seam:{}:{code}:{detail}", spec.id);
         spec.normal = spec
             .normal
             .try_normalize()
-            .ok_or("Invalid pull direction")?;
-        let context = |e: String| format!("{}: {e}", spec.label);
-        let (a, b, rim) = resolve(&torso, s).map_err(context)?;
-        // A subsequent cut must leave the entire earlier seat on part zero.
-        // Compact() renumbers vertices, so track exact world coordinates.
-        if !protected.is_empty()
-            && b.t
-                .iter()
-                .flatten()
-                .any(|&i| protected.contains(&key(b.v[i as usize])))
-        {
-            return Err(context(
-                "This cut moves or damages an earlier socket; use disjoint loops".into(),
+            .ok_or_else(|| context("loop", "Invalid pull direction"))?;
+        // A repeated guide can coincide exactly with a previous rim. Detect it
+        // before retriangulation could create a zero-volume sliver.
+        if let Some(previous) = items[..index].iter().position(|item| {
+            matches!(item, MultiCutItem::Seam(prior) if prior.points.len() == s.points.len()
+                && prior.points.iter().all(|p| s.points.contains(p)))
+        }) {
+            return Err(format!(
+                "seam:{},{}:damage:Duplicate seam",
+                spec.id, ids[previous]
             ));
         }
-        let cap_start = a.t.len();
-        let r = crate::seam_seat::close_seam(&torso, a, b, &rim, &spec).map_err(context)?;
+        let (owner, a, b, rim) = resolve_owner(&pieces, s).map_err(|e| context("loop", &e))?;
+        let (a_start, b_start) = (a.t.len(), b.t.len());
+        let new_id = pieces.len();
+        // Only the two fragments of the cut owner can inherit its joint sides.
+        // The complete, oriented seat faces must stay together on one of them.
+        for (idx, (guard, pair)) in guards.iter().zip(&mut pairs).enumerate() {
+            for (endpoint, is_peg) in [(&mut pair.socket_part, false), (&mut pair.peg_part, true)] {
+                if *endpoint == owner
+                    && guard
+                        .detaches(&a, &b, is_peg)
+                        .map_err(|e| format!("seam:{},{}:damage:{e}", spec.id, ids[idx]))?
+                {
+                    *endpoint = new_id;
+                }
+            }
+        }
+        let r = crate::seam_seat::close_seam(&pieces[owner].part.mesh, a, b, &rim, &spec).map_err(
+            |e| {
+                // A thin slice can fail to seat a new key before we recheck the
+                // old one. Name the previous joint only if the failed seam
+                // passes through its seat's required backing, inside this loop.
+                if e.contains("wall") {
+                    if let Ok(field) = Field::fit(s) {
+                        let outline: Vec<_> =
+                            field.offsets.iter().map(|&(p, _)| p.as_dvec2()).collect();
+                        for (i, pair) in pairs.iter().enumerate() {
+                            if pair.peg_part != owner && pair.socket_part != owner {
+                                continue;
+                            }
+                            let seat = reports[i].plane_origin;
+                            if field.signed(seat).abs() < spec.min_wall
+                                && in_poly(field.xy(seat - field.origin).as_dvec2(), &outline)
+                            {
+                                return format!("seam:{},{}:damage:{e}", spec.id, ids[i]);
+                            }
+                        }
+                    }
+                }
+                context("joint", &e)
+            },
+        )?;
         if !r.report.watertight_a
             || !r.report.watertight_b
             || !r.report.min_wall_ok
@@ -715,17 +857,21 @@ pub(crate) fn split_seams(
             || !(0.0..0.001).contains(&r.report.cap_gap_mm)
         {
             return Err(context(
-                "Joint or mating surface failed verification".into(),
+                "joint",
+                "Joint or mating surface failed verification",
             ));
         }
-        guards.push(crate::seam_seat::SocketGuard::capture(
+        guards.push(crate::seam_seat::JointGuard::capture(
             &r,
-            cap_start,
+            a_start,
+            b_start,
             spec.min_wall,
         ));
-        for face in &r.part_a.t[cap_start..] {
-            protected.extend(face.map(|i| key(r.part_a.v[i as usize])));
-        }
+        pairs.push(JointPair {
+            socket_part: owner,
+            peg_part: new_id,
+        });
+        ids.push(spec.id);
         let name = match spec.label.as_str() {
             "Neck" => "Head",
             "Right shoulder" => "Right arm",
@@ -734,39 +880,45 @@ pub(crate) fn split_seams(
             "Left hip" => "Left leg",
             s => s,
         };
-        torso = r.part_a;
+        pieces[owner].part.mesh = r.part_a;
         reports.push(r.report);
-        detached.push(MultiSplitPart {
+        pieces.push(MultiSplitPart {
             part: PartMesh {
                 name: name.into(),
                 mesh: r.part_b,
             },
             explode_dir: spec.normal,
         });
+        // Verify after *each* change to an endpoint. An unchanged part retains
+        // its last verified geometry. This identifies the precise offending
+        // cut, including a wall shaved without crossing a protected face.
+        for (i, pair) in pairs.iter().enumerate() {
+            let (a, b) = (pair.socket_part, pair.peg_part);
+            if [a, b].iter().any(|&p| p == owner || p == new_id) {
+                guards[i]
+                    .recheck(&pieces[a].part.mesh, &pieces[b].part.mesh, &mut reports[i])
+                    .map_err(|e| {
+                        if i == index {
+                            context("joint", &e)
+                        } else {
+                            format!("seam:{},{}:damage:{e}", spec.id, ids[i])
+                        }
+                    })?;
+            }
+        }
     }
-    for (guard, report) in guards.iter().zip(&mut reports) {
-        guard.recheck(&torso, report)?;
-    }
-    let limbs: Vec<_> = detached
+    let meshes: Vec<_> = pieces.iter().map(|p| &p.part.mesh).collect();
+    let joints: Vec<_> = pairs
         .iter()
-        .map(|p| (&p.part.mesh, p.explode_dir))
+        .zip(&reports)
+        .map(|(pair, r)| (pair.socket_part, pair.peg_part, r.plane_normal))
         .collect();
-    let assembly_order = crate::seam_sweep::check_assembly(&torso, &limbs)?
-        .into_iter()
-        .map(|i| i + 1)
-        .collect();
-    detached.insert(
-        0,
-        MultiSplitPart {
-            part: PartMesh {
-                name: "Torso".into(),
-                mesh: torso,
-            },
-            explode_dir: Vec3::ZERO,
-        },
-    );
+    let assembly_order = crate::seam_sweep::check_assembly(&meshes, &joints)
+        .map_err(|e| assembly_error(&e, &ids))?;
+    apply_tree(&mut pieces, &joints, &assembly_order);
     let mut res = MultiSplitResult {
-        parts: detached,
+        parts: pieces,
+        joint_pairs: pairs,
         reports,
         all_watertight: true,
         warnings: vec![],
@@ -781,6 +933,14 @@ pub(crate) fn split_seams(
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn obstruction_reports_only_the_actual_insertion_and_not_a_pegs_first_owner() {
+        assert_eq!(
+            assembly_error("joint:1:2:blocked", &[88, 47]),
+            "seam:47:assembly:blocked"
+        );
+    }
+
     #[test]
     #[ignore = "needs INVORA_VEGETA_3MF"]
     fn all_five_cyclic_paths_separate_their_branch() {
@@ -831,8 +991,8 @@ mod tests {
             }
             assert_eq!(collisions, 0);
             assert_eq!(
-                crate::seam_sweep::check_assembly(&a, &[(&b, s.spec.normal)]).unwrap(),
-                [0]
+                crate::seam_sweep::check_assembly(&[&a, &b], &[(0, 1, s.spec.normal)]).unwrap(),
+                [1]
             );
             assert!(relief > 0.2);
             assert!(b.t.len() < a.t.len());

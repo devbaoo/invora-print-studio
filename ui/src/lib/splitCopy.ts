@@ -10,7 +10,8 @@ const seams = new Map([
   ['Manual seam', ['Đường tự vẽ', 'Manual seam']],
 ]);
 const parts = new Map([
-  ['Torso', 'Thân'], ['Head', 'Đầu và cổ'], ['Right arm', 'Tay phải'], ['Left arm', 'Tay trái'],
+  ['Torso', 'Thân'], ['Upper torso', 'Thân trên'], ['Lower torso', 'Thân dưới'],
+  ['Head', 'Đầu và cổ'], ['Right arm', 'Tay phải'], ['Left arm', 'Tay trái'],
   ['Right leg', 'Chân phải'], ['Left leg', 'Chân trái'], ['Manual seam', 'Đường tự vẽ'],
 ]);
 
@@ -69,12 +70,17 @@ export function splitCopy(lang: Lang) {
     distance: vi ? 'Khoảng tách' : 'Separation',
     parts: (n: number) => vi ? `${n} phần` : `${n} part${n === 1 ? '' : 's'}`,
     pair: vi ? 'Xem chốt và lỗ' : 'Inspect peg and socket',
+    choosePair: vi ? 'Chọn khớp' : 'Select connector',
     peg: vi ? 'Chốt' : 'Peg', socket: vi ? 'Lỗ' : 'Socket',
     markers: vi ? 'Hiện vị trí khớp' : 'Show joint markers',
     back: vi ? 'Sửa đường cắt' : 'Edit cuts',
+    analyze: vi ? 'Phân tích các phần' : 'Analyze parts',
+    analyzing: vi ? 'Đang phân tích…' : 'Analyzing…',
+    analyzeHint: vi ? 'Tính lại preset và chi phí theo bố trí khi xuất.' : 'Recalculate print settings and cost using the export layout.',
     measured: vi ? 'Số đo khớp' : 'Joint measurements',
     order: vi ? 'Thứ tự lắp' : 'Assembly order',
-    depth: vi ? 'sâu' : 'depth',
+    pegLength: vi ? 'chốt dài' : 'peg length',
+    socketDepth: vi ? 'lỗ sâu' : 'socket depth',
     openMesh: vi ? 'Có phần chưa kín khối.' : 'Some parts are not watertight.',
     blocked: vi ? 'Chưa thể xuất. Kiểm tra lại đường cắt và khớp nối.' : 'Export unavailable. Check the cuts and connectors.',
     fitNote: vi ? 'Số đo trên mô hình, chưa thử lắp bản in.' : 'Model measurements only. Printed fit has not been tested.',

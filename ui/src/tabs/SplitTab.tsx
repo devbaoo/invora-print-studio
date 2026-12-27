@@ -1,5 +1,5 @@
 import {
-  ArrowRight, ChevronDown, Eye, Focus, Palette, PanelRightClose, PenTool, Plus,
+  AlertTriangle, ArrowRight, ChevronDown, Eye, Focus, Palette, PanelRightClose, PenTool, Plus,
   RotateCcw, Scan, Sparkles, Spline, Trash2,
 } from 'lucide-react';
 import type {
@@ -62,7 +62,11 @@ export interface SplitTabProps {
   onTogglePartVisibility: (id: number) => void;
   selectedPartId: number | null;
   onSelectPart: (id: number | null) => void;
-  onFocusJoint: (partIndex: number) => void;
+  focusedReportIndex?: number | null;
+  onFocusJoint: (reportIndex: number) => void;
+  splitError: { message: string; cutIds: number[] } | null;
+  onAnalyzeResult: () => void;
+  analyzingResult: boolean;
   showJoints: boolean;
   onShowJoints: (v: boolean) => void;
   explodeMm: number;
@@ -97,6 +101,7 @@ function SplitEditor(p: SplitTabProps) {
   const surface = selected?.stroke_kind === 'seam';
   const busy = p.splitting || p.draftActive;
   const multicolor = (p.colorCount ?? 0) >= 2;
+  const conflicts = cuts.filter(c => c.enabled && p.splitError?.cutIds.includes(c.id));
 
   return <>
     <div className="si-scroll">
@@ -119,9 +124,11 @@ function SplitEditor(p: SplitTabProps) {
               const seam = c.stroke_kind === 'seam';
               const label = (seam ? seamName(c.label, lang) : c.label) || `${cutLabel.zone} #${c.id}`;
               const detail = seam ? seamPart(c.label, lang) || `#${c.id}` : c.stroke_kind === 'patch' ? sc.surfacePatch : c.stroke_kind === 'ring' ? sc.ring : c.closed_contour ? s.contour : c.radius_mm != null ? `R ${formatNumber(c.radius_mm, 0)} mm` : s.full;
-              return <div key={c.id} className="si-row" data-active={c.id === p.selectedCutId}>
-                <button className="si-item" aria-pressed={c.id === p.selectedCutId} onClick={() => p.onSelectCut(c.id)}>
-                  {seam ? <Spline /> : <Scan />}<span>{label}</span><small>{c.enabled ? detail : t.off}</small>
+              const conflict = conflicts.includes(c);
+              return <div key={c.id} className="si-row" data-active={c.id === p.selectedCutId} data-conflict={conflict || undefined}>
+                <button className="si-item" aria-pressed={c.id === p.selectedCutId} onClick={() => p.onSelectCut(c.id)}
+                  aria-describedby={conflict ? 'split-conflict' : undefined}>
+                  {conflict ? <AlertTriangle /> : seam ? <Spline /> : <Scan />}<span>{label}</span><small>{c.enabled ? detail : t.off}</small>
                 </button>
                 <Visibility lang={lang} name={label} hidden={p.hiddenCutIds.includes(c.id)} toggle={() => p.onToggleCutVisibility(c.id)} />
               </div>;
@@ -176,6 +183,10 @@ function SplitEditor(p: SplitTabProps) {
     </div>
     <footer>
       {mode === 'mixed' && <p role="alert">{t.mixed}</p>}
+      {p.splitError && <div className="si-conflict" role="alert" id="split-conflict">
+        {conflicts.length > 0 && <strong>{conflicts.map(c => `${seamName(c.label, lang)} #${c.id}`).join(' · ')}</strong>}
+        <span>{p.splitError.message}</span>
+      </div>}
       <button className="si-button si-primary" disabled={blocked} onClick={() => p.onRunMultiSplit()}>
         {p.splitting ? s.splitting : mode === 'surface' ? t.previewN(enabled + 1) : mode === 'legacy' ? s.runSplitN(enabled) : t.preview}<ArrowRight />
       </button>
