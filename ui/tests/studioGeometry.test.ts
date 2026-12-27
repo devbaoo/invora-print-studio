@@ -43,6 +43,19 @@ test('surface draft requires deliberate close and 4–128 finite, non-repeated a
   assert.equal(edit.canSubmitSeam(Array.from({length:129},(_,i)=>[i,0,0]),true),false);
 });
 
+test('disconnected drag fragments must not count the invisible gap as drawn coverage',()=>{
+  const left = {cad:[[-11,-12,0],[-9,-12,0]] as [number,number,number][]};
+  const right = {cad:[[9,-12,0],[11,-12,0]] as [number,number,number][]};
+  assert.equal(edit.draftGap([left,right]),1);
+  assert.equal(edit.draftGap([left,{cad:[[-8,-12,0],[-5,-12,0]]}]),null);
+  assert.equal(edit.draftGap([{cad:[...left.cad,...right.cad]}]),null,'explicit knot placement is one path');
+});
+
+test('flag a large surface jump within a rejected draft, not a normal segment',()=>{
+  assert.equal(edit.strokeJump([[0,0,0],[1,0,0],[2,0,0],[3,0,0]]),null);
+  assert.equal(edit.strokeJump([[0,0,0],[1,0,0],[2,0,0],[3,12,0],[4,12,0]]),2);
+});
+
 test('draft history undoes a closed loop to its open form, then redoes closure',()=>{
   const history=edit.createDraftHistory<number>();
   history.push([1,2,3,4],false);

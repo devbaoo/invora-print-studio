@@ -114,8 +114,26 @@ export function guideState(cut: {id:number; enabled:boolean}, hidden: readonly n
   return hidden.includes(cut.id) ? 'hidden' : 'visible';
 }
 
-export function draftConflict(error: {cutIds: readonly number[]} | null | undefined, seamTool: boolean, closed: boolean) {
-  return seamTool && closed && error?.cutIds.length === 0;
+export function draftConflict(error: {cutIds: readonly number[]} | null | undefined, drawing: boolean, hasPoints: boolean) {
+  return drawing && hasPoints && error?.cutIds.length === 0;
+}
+
+/** Only bridge the small endpoint mismatch of two consecutive brush gestures. */
+export function draftGap(paths: {cad: Point[]}[]) {
+  for (let i=1; i<paths.length; i++) {
+    const a = paths[i-1].cad.at(-1), b = paths[i].cad[0];
+    if (!a || !b || Math.hypot(a[0]-b[0], a[1]-b[1], a[2]-b[2]) > 2) return i;
+  }
+  return null;
+}
+
+/** An unusually long jump on a rejected trace may have landed on another limb. */
+export function strokeJump(points: Point[]) {
+  if (points.length < 4) return null;
+  const steps = points.slice(1).map(([x,y,z],i) => Math.hypot(x-points[i][0], y-points[i][1], z-points[i][2]));
+  const sorted = [...steps].sort((a,b) => a-b);
+  const longest = sorted[sorted.length-1];
+  return longest > Math.max(4, 4 * sorted[Math.floor(sorted.length/2)]) ? steps.indexOf(longest) : null;
 }
 
 /** Broad regions first, then subassemblies: a waist mask must not repaint both arms. */

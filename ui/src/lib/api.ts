@@ -1,3 +1,4 @@
+import type { StrokeIntent } from './splitSession';
 import { Channel, invoke } from "@tauri-apps/api/core";
 import { open as openDialog, save as saveDialog } from "@tauri-apps/plugin-dialog";
 import type {
@@ -257,18 +258,39 @@ export class SplitError extends Error {
 
   static from(error: unknown, lang: Lang): SplitError {
     const raw = error instanceof Error ? error.message : String(error);
+    if (raw.startsWith('No cut succeeded')) return new SplitError(lang === 'vi'
+      ? 'Chưa tách được phần nào. Vẽ ngang vùng dày hơn để có chỗ đặt khớp.'
+      : 'No parts were split. Draw across a thicker area to fit the joint.', 'split', []);
     const match = /^seam:(\d+(?:,\d+)*)?:(loop|joint|damage|assembly):/.exec(raw);
     if (!match) {
       const vi: Record<string, string> = {
-        'No cut succeeded': 'Chưa tách được phần nào. Hãy vẽ ngang vùng dày hơn để có chỗ đặt khớp.',
         'Part exceeds build volume': 'Có phần vượt kích thước bàn in. Tách phần này thành các phần nhỏ hơn.',
         'Parts do not fit the plate; export assembled and use multiple plates': 'Không đủ chỗ trên bàn in. Tắt xếp bàn khi xuất và chia ra nhiều bàn trong phần mềm cắt lớp.',
         'Repair or orient the solid before cutting seams': 'Hãy sửa lưới hoặc hướng mặt trước khi tách.',
       };
       return new SplitError(lang === 'vi' && Object.hasOwn(vi, raw) ? vi[raw] : raw, 'split', []);
     }
+    const ids = match[1] ? match[1].split(',').map(Number) : [];
+    if (raw.includes('Stroke is ambiguous')) return new SplitError(lang === 'vi'
+      ? 'Có nhiều vòng gần nét vẽ. Xoay mô hình để chỉ vẽ trên phần muốn tách.'
+      : 'Several loops match this stroke. Rotate the model and draw only on the intended part.', 'loop', ids);
+    if (raw.includes('repair the source mesh') || raw.includes('non-manifold')) return new SplitError(lang === 'vi'
+      ? 'Lưới bị hở hoặc chồng mặt tại đường cắt. Sửa lưới rồi thử lại.'
+      : 'The mesh is open or non-manifold at the cut. Repair it and try again.', 'loop', ids);
+    if (raw.includes('Trace around the joint')) return new SplitError(lang === 'vi'
+      ? 'Để khép vòng thủ công, hãy đặt điểm cả ở mặt sau. Hoặc kéo một nét ngang mặt trước để tự khép.'
+      : 'Place points around the back for a manual loop, or drag across the front for automatic closure.', 'loop', ids);
+    if (raw.endsWith('Select one connected solid') || raw.endsWith('Select one connected body')) return new SplitError(lang === 'vi'
+      ? 'Có chi tiết rời không chạm thân. Hãy mở riêng mô hình cần cắt.'
+      : 'A separate object does not touch the body. Open just the model to cut.', 'loop', ids);
+    if (raw.endsWith('A detail crosses the seam')) return new SplitError(lang === 'vi'
+      ? 'Đường cắt đi qua chi tiết gắn trên thân. Dời nét vẽ lên hoặc xuống một chút.'
+      : 'An attached detail crosses this cut. Move the stroke slightly up or down.', 'loop', ids);
+    if (!ids.length && match[2] === 'loop') return new SplitError(lang === 'vi'
+      ? 'Chưa xác định được vòng cắt. Hãy kéo một nét dài hơn ngang cùng một vùng trên mô hình.'
+      : 'Could not find one loop. Draw a longer stroke across the same part of the model.', 'loop', ids);
     const code = raw.endsWith(':Duplicate seam') ? 'duplicate' : match[2] as keyof typeof seamErrors;
-    return new SplitError(seamErrors[code][lang], code, match[1] ? match[1].split(',').map(Number) : []);
+    return new SplitError(seamErrors[code][lang], code, ids);
   }
 }
 
@@ -277,11 +299,11 @@ export async function strokeToCut(
   normals: [number, number, number][],
   viewDir: [number, number, number],
   closedContour: boolean | null = null,
-  surface = false,
+  intent: StrokeIntent = 'legacy',
   lang: Lang = 'vi',
 ): Promise<CutSpecDto> {
   if (!isTauriRuntime()) {
-    if (surface) requireDesktop();
+    if (intent === 'exact' || intent === 'complete') requireDesktop();
     const c = points.reduce((a, p) => [a[0] + p[0], a[1] + p[1], a[2] + p[2]], [0, 0, 0]).map((v) => v / points.length);
     return {
       id: 0,
@@ -300,7 +322,7 @@ export async function strokeToCut(
     };
   }
   const before = revision;
-  const cut = await invoke<CutSpecDto>("stroke_to_cut_cmd", { points, normals, viewDir, closedContour, surface, modelId })
+  const cut = await invoke<CutSpecDto>("stroke_to_cut_cmd", { points, normals, viewDir, closedContour, intent, modelId })
     .catch(err => { throw SplitError.from(err, lang); });
   if (before !== revision) throw staleResult();
   return cut;

@@ -1058,8 +1058,8 @@ async fn suggest_cuts_cmd(
 }
 
 #[tauri::command]
-fn stroke_to_cut_cmd(
-    surface: bool,
+async fn stroke_to_cut_cmd(
+    intent: String,
     model_id: u64,
     points: Vec<[f32; 3]>,
     normals: Vec<[f32; 3]>,
@@ -1067,20 +1067,48 @@ fn stroke_to_cut_cmd(
     closed_contour: Option<bool>,
     state: State<'_, Mutex<AppState>>,
 ) -> Result<CutSpecDto, String> {
-    let st = state.lock().map_err(|_| "State lock poisoned")?;
-    st.geometry.check_model(model_id)?;
-    let pts: Vec<Vec3> = points.into_iter().map(Vec3::from).collect();
-    if surface {
-        if closed_contour != Some(true) {
-            return Err("seam::loop:Open seam".into());
+    let parts = {
+        let st = state.lock().map_err(|_| "State lock poisoned")?;
+        st.geometry.check_model(model_id)?;
+        st.parts.clone()
+    };
+    let cut = tauri::async_runtime::spawn_blocking(move || {
+        let pts: Vec<Vec3> = points.into_iter().map(Vec3::from).collect();
+        let nrm: Vec<Vec3> = normals.into_iter().map(Vec3::from).collect();
+        drawn_cut(&parts, &pts, &nrm, Vec3::from(view_dir), closed_contour, &intent)
+    }).await.map_err(|e| format!("Stroke task error: {e}"))??;
+    state.lock().map_err(|_| "State lock poisoned")?.geometry.check_model(model_id)?;
+    Ok(cut)
+}
+
+fn drawn_cut(
+    parts: &[PartMesh], pts: &[Vec3], normals: &[Vec3], view: Vec3,
+    closed_contour: Option<bool>, intent: &str,
+) -> Result<CutSpecDto, String> {
+    let complete = || {
+        invora_print_studio::surface_seam_from_stroke(parts, pts, view)
+            .map(|s| CutSpecDto::from(&s))
+            .map_err(|e| if e.starts_with("No safe seat") {
+                format!("seam::joint:{e}")
+            } else {
+                format!("seam::loop:{e}")
+            })
+    };
+    match intent {
+        "complete" => return complete(),
+        "exact" if closed_contour == Some(true) => {
+            let seam = surface_seam_from_points(parts, pts).map_err(|e| format!("seam::loop:{e}"))?;
+            return Ok(CutSpecDto::from(&seam));
         }
-        let seam = surface_seam_from_points(&st.parts, &pts).map_err(|e| format!("seam::loop:{e}"))?;
-        return Ok(CutSpecDto::from(&seam));
+        "exact" => return Err("seam::loop:Open seam".into()),
+        "auto" | "legacy" => (),
+        _ => return Err("Unknown drawing tool".into()),
     }
-    let nrm: Vec<Vec3> = normals.into_iter().map(Vec3::from).collect();
-    let (spec, detected_closed) =
-        cut_from_stroke_classified_parts(&st.parts, &pts, &nrm, Vec3::from(view_dir))?;
+    let (spec, detected_closed) = cut_from_stroke_classified_parts(parts, pts, normals, view)?;
     let is_closed = closed_contour.unwrap_or(detected_closed);
+    if intent == "auto" && !is_closed {
+        return complete();
+    }
     let mut dto = CutSpecDto::from(&spec);
     dto.closed_contour = is_closed;
     dto.stroke_kind = Some(if is_closed { "patch" } else { "ring" }.to_string());

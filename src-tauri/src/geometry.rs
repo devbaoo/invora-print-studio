@@ -299,7 +299,7 @@ pub(super) fn prepare_multi(
     // Legacy cuts can return every original object with only a warning.
     // Never publish those unchanged objects as a successful split.
     if result.reports.is_empty() {
-        return Err("No cut succeeded".into());
+        return Err(format!("No cut succeeded: {}", result.warnings.join("; ")));
     }
     let mut reports: Vec<_> = result.reports.iter().map(split_report_to_dto).collect();
     if surface {

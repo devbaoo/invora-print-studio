@@ -68,6 +68,17 @@ test('live displacement and reset are keyed to the selected seam, not the global
   assert.match(reset(render({initialStroke: seam.stroke})) ?? '', /disabled/);
 });
 
+test('drawing instructions and failed cuts give a localized next step', async () => {
+  const { SplitError } = await vite.ssrLoadModule('/src/lib/api.ts');
+  assert.match(text(render({tool:'seam'})), /Kéo một nét ngang mặt trước/);
+  assert.match(SplitError.from('No cut succeeded: No room for a joint','vi').message,/Chưa tách được phần nào/);
+  assert.match(SplitError.from('seam::loop:A detail crosses the seam','vi').message,/chi tiết/);
+  assert.match(SplitError.from('seam::loop:No single separating loop','en').message,/longer stroke/);
+  assert.match(SplitError.from('seam::loop:Stroke is ambiguous; trace a single branch','vi').message,/nhiều vòng/);
+  assert.match(SplitError.from('seam::loop:Open seam; repair the source mesh','vi').message,/lưới/);
+  assert.match(SplitError.from('seam::loop:Select one connected body','en').message,/separate object/);
+});
+
 test('a mixed or unfinished plan cannot run a preview', () => {
   for (const html of [render({ cuts: [seam, plane] }), render({ draftActive: true })]) {
     assert.ok(html.split('<button').some(button => /disabled/.test(button) && /Xem trước/.test(button)));

@@ -43,6 +43,22 @@ export function cutMode(cuts: CutSpecDto[]) {
   return seams.length === enabled.length ? 'surface' : 'mixed';
 }
 
+export type StrokeIntent = 'complete' | 'exact' | 'auto' | 'legacy';
+
+export function strokeIntent(cuts: CutSpecDto[], seamTool: boolean, closed: boolean | null): StrokeIntent {
+  if (seamTool) return closed ? 'exact' : 'complete';
+  const mode = cutMode(cuts);
+  if (closed || mode === 'legacy' || mode === 'mixed') return 'legacy';
+  return mode === 'empty' && closed === null ? 'auto' : 'complete';
+}
+
+export function strokeGeometry(spec: CutSpecDto, points: CutSpecDto['stroke'], normals: CutSpecDto['stroke_normals']) {
+  // The fitted ring has its own sampling and no longer corresponds to brush normals.
+  return spec.stroke_kind === 'seam'
+    ? { stroke: spec.stroke, stroke_normals: undefined, closed_contour: true }
+    : { stroke: points, stroke_normals: normals, closed_contour: spec.closed_contour };
+}
+
 /** The bridge owns geometric checks. Never authorize an incomplete preview client-side. */
 export function canExport(result: MultiSplitResponseDto | null, seamCount: number) {
   if (!result || !Number.isSafeInteger(result.result_id) || result.result_id <= 0) return false;

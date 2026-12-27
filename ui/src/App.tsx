@@ -3,7 +3,7 @@ import { createUpdater } from './lib/updater';
 import { PrintBasis } from './components/PrintBasis';
 import { useLayoutProfile } from './lib/useLayoutProfile';
 import { CanvasTools, ShortcutSearch } from "./components/StudioChrome";
-import { createSplitSession, canExport, cutMode, inspectPair, toggleHidden, sourceStroke, withSourceStroke, leavesDraft, openInitialDocument } from "./lib/splitSession";
+import { strokeIntent, strokeGeometry, createSplitSession, canExport, cutMode, inspectPair, toggleHidden, sourceStroke, withSourceStroke, leavesDraft, openInitialDocument } from "./lib/splitSession";
 import { getCurrentWebview } from "@tauri-apps/api/webview";
 import {
   Calculator,
@@ -569,11 +569,12 @@ export function App() {
       closedContour: boolean | null = null,
       kind?: 'seam',
     ): Promise<boolean> => {
-      const surface = kind === 'seam' || tool === 'seam';
+      const intent = strokeIntent(cutsRef.current, kind === 'seam' || tool === 'seam', closedContour);
       if (splitting) return false;
       const current = session.start();
       try {
-        const spec = await strokeToCut(points, normals, viewDir, closedContour, surface, lang);
+        const spec = await strokeToCut(points, normals, viewDir, closedContour, intent, lang);
+        const surface = spec.stroke_kind === 'seam';
         if (!current()) return false;
         const id = cutSeq.current++;
         mutateCuts((prev) => [
@@ -582,9 +583,7 @@ export function App() {
             ...spec,
             id,
             label: surface ? spec.label : `${COPY[lang].cutLabel.brush} #${id}`,
-            stroke: surface ? spec.stroke ?? points : points,
-            stroke_normals: normals,
-            closed_contour: closedContour ?? spec.closed_contour ?? false,
+            ...strokeGeometry(spec, points, normals),
             joint: surface ? 'keyed' : splitParams.joint,
             radial_clear: splitParams.radial_clear,
             axial_clear: splitParams.axial_clear,

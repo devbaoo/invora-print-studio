@@ -1,7 +1,7 @@
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
 import type { CutSpecDto, MultiSplitResponseDto } from '../src/lib/types.ts';
-import { createSplitSession, canExport, cutMode, inspectPair, toggleHidden, withSourceStroke, sourceStroke, leavesDraft, openInitialDocument, readLayout, matchesBasis } from '../src/lib/splitSession.ts';
+import { strokeIntent, strokeGeometry, createSplitSession, canExport, cutMode, inspectPair, toggleHidden, withSourceStroke, sourceStroke, leavesDraft, openInitialDocument, readLayout, matchesBasis } from '../src/lib/splitSession.ts';
 
 const seam: CutSpecDto = {
   id: 2, label: 'Neck', enabled: true, origin: [0, 0, 0], normal: [0, 0, 1], radius_mm: null,
@@ -9,6 +9,22 @@ const seam: CutSpecDto = {
   radial_clear: 0.2, axial_clear: 0.25, min_wall: 1.6, chamfer: 0.6,
 };
 const plane: CutSpecDto = { ...seam, id: 3, stroke_kind: undefined, closed_contour: false, stroke: undefined };
+test('single ring and extra waist strokes produce one editable surface seam without legacy overrides', () => {
+  for (const existing of [[], Array.from({length:5},(_,id)=>({...seam,id}))]) {
+    assert.equal(strokeIntent(existing, false, false), 'complete');
+    assert.equal(strokeIntent(existing, true, false), 'complete');
+    assert.equal(strokeIntent(existing, true, true), 'exact');
+    assert.equal(strokeIntent(existing, false, true), 'legacy');
+    const cut = {...seam,...strokeGeometry(seam, [[1,2,3]], [[1,0,0]])};
+    assert.equal(cut.closed_contour, true);
+    assert.deepEqual(cut.stroke, seam.stroke);
+    assert.equal(cut.stroke_normals, undefined);
+    assert.equal(cutMode([...existing,cut]), 'surface');
+    assert.equal(strokeIntent(existing,false,null),existing.length ? 'complete' : 'auto');
+  }
+  assert.equal(strokeIntent([plane], false, false), 'legacy');
+  assert.deepEqual(strokeGeometry(plane,[[1,2,3]],[[1,0,0]]).stroke, [[1,2,3]]);
+});
 const result = {
   result_id: 7, part_count: 2, all_watertight: true,
   preview_parts: [{part_index: 0}, {part_index: 1}],

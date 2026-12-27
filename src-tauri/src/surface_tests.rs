@@ -94,6 +94,69 @@ fn invalid_seams_and_mixed_modes_are_not_silently_downgraded() {
     ));
 }
 
+#[test]
+fn smart_ring_returns_closed_surface_knots_and_never_silently_downgrades() {
+    let solid = Mesh {
+        v: (0..8)
+            .map(|i| Vec3::new((i & 1) as f32, ((i >> 1) & 1) as f32, (i >> 2) as f32) * 60.)
+            .collect(),
+        t: vec![
+            [0, 2, 3],
+            [0, 3, 1],
+            [4, 5, 7],
+            [4, 7, 6],
+            [0, 1, 5],
+            [0, 5, 4],
+            [2, 6, 7],
+            [2, 7, 3],
+            [0, 4, 6],
+            [0, 6, 2],
+            [1, 3, 7],
+            [1, 7, 5],
+        ],
+    };
+    let body = [PartMesh {
+        name: "test".into(),
+        mesh: solid,
+    }];
+    let stroke = [2., 14., 26., 38., 50., 58.].map(|x| Vec3::new(x, 0., 30.));
+    for intent in ["complete", "auto"] {
+        let dto = drawn_cut(&body, &stroke, &[-Vec3::Y; 6], Vec3::Y, None, intent).unwrap();
+        assert!(dto.closed_contour && dto.stroke_kind.as_deref() == Some("seam"));
+        assert!(dto.stroke.as_ref().unwrap().iter().any(|p| p[1] > 30.));
+        let (surface, cuts) = cut_items(vec![dto]).unwrap();
+        let result = split_multi_ex(&body, &cuts, false, BED).unwrap();
+        let (preview, output) = prepare_multi(result, surface, true, 2).unwrap();
+        assert_eq!(
+            (
+                preview.part_count,
+                preview.reports.len(),
+                output.parts.len()
+            ),
+            (2, 1, 2)
+        );
+    }
+    let legacy = drawn_cut(
+        &body,
+        &stroke,
+        &[-Vec3::Y; 6],
+        Vec3::Y,
+        Some(false),
+        "legacy",
+    )
+    .unwrap();
+    assert_eq!(legacy.stroke_kind.as_deref(), Some("ring"));
+    let input = [PartMesh {
+        name: "small".into(),
+        mesh: tetra(0.),
+    }];
+    let line = vec![Vec3::ZERO, Vec3::X, Vec3::Y, Vec3::Z];
+    let e = drawn_cut(&input, &line, &[], Vec3::Y, Some(false), "complete").unwrap_err();
+    assert!(e.starts_with("seam::loop:"));
+    assert!(drawn_cut(&input, &line, &[], Vec3::Y, Some(false), "exact").is_err());
+    assert!(drawn_cut(&input, &line, &[], Vec3::Y, None, "bad").is_err());
+}
+
 fn tetra(dx: f32) -> Mesh {
     Mesh {
         v: vec![
@@ -167,7 +230,10 @@ fn unchanged_three_object_input_is_not_a_successful_split() {
     unchanged.joint_pairs.clear();
     unchanged.assembly_order.clear();
     unchanged.warnings.push("No room for a joint".into());
-    assert!(prepare_multi(unchanged, false, false, 77).is_err());
+    let Err(error) = prepare_multi(unchanged, false, false, 77) else {
+        panic!("unchanged input published")
+    };
+    assert!(error.contains("No room for a joint"), "{error}");
 }
 
 #[test]
