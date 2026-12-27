@@ -1,7 +1,7 @@
 use glam::Vec3;
 use invora_print_studio::{
     arrange_surface_parts, load_parts, split_multi_ex, suggest_surface_seams,
-    surface_seam_from_points, write_3mf, Mesh, MultiCutItem, PartMesh,
+    surface_seam_from_points, surface_seam_from_stroke, write_3mf, Mesh, MultiCutItem, PartMesh,
 };
 use std::path::PathBuf;
 
@@ -301,12 +301,8 @@ fn manual_raised_arm_uses_the_local_axis_not_world_height() {
 }
 
 // Geometry sampled along the original belt, not inferred by the engine.
-#[test]
-#[ignore = "local 3MF: set INVORA_VEGETA_3MF"]
-fn waist_keeps_all_six_joints_in_either_cut_order() {
-    let path = std::env::var_os("INVORA_VEGETA_3MF").expect("set INVORA_VEGETA_3MF");
-    let source = load_parts(std::path::Path::new(&path)).unwrap();
-    let belt = [
+fn belt_samples() -> [Vec3; 16] {
+    [
         [124.89049, 127.15267],
         [125.48691, 121.892075],
         [127.26076, 115.75001],
@@ -324,8 +320,15 @@ fn waist_keeps_all_six_joints_in_either_cut_order() {
         [127.03293, 139.57968],
         [125.20569, 133.00522],
     ]
-    .map(|[x, y]| Vec3::new(x, y, 133.5));
-    let mut waist = surface_seam_from_points(&source, &belt).unwrap();
+    .map(|[x, y]| Vec3::new(x, y, 133.5))
+}
+
+#[test]
+#[ignore = "local 3MF: set INVORA_VEGETA_3MF"]
+fn waist_keeps_all_six_joints_in_either_cut_order() {
+    let path = std::env::var_os("INVORA_VEGETA_3MF").expect("set INVORA_VEGETA_3MF");
+    let source = load_parts(std::path::Path::new(&path)).unwrap();
+    let mut waist = surface_seam_from_points(&source, &belt_samples()).unwrap();
     waist.spec.id = 55;
     let mut seams = suggest_surface_seams(&source);
     assert_eq!(seams.len(), 5);
@@ -380,5 +383,179 @@ fn waist_keeps_all_six_joints_in_either_cut_order() {
             }
         }
         seams.rotate_right(1);
+    }
+}
+
+#[test]
+fn smart_draw_dense_uneven_front_line_preserves_tilt_and_splits_once() {
+    let source = prism();
+    let mut points = vec![];
+    for i in 0..=360 {
+        let x = 22. * (i as f32 / 360.).powi(3) - 11.;
+        let p = Vec3::new(x, -12., 1. + 0.2 * x + 0.15 * (x * 3.).sin());
+        points.extend([p, p]);
+        if i == 310 {
+            points.extend([p - 1.2 * Vec3::X, p]);
+        }
+    }
+    let s = surface_seam_from_stroke(&source, &points, Vec3::Y).unwrap();
+    assert!((4..=128).contains(&s.points.len()));
+    assert!(s.points.iter().all(|p| (p.z - 1. - 0.2 * p.x).abs() < 0.3));
+    assert!(s.points.iter().any(|p| p.y > 11.9));
+    let out = split_multi_ex(&source, &[MultiCutItem::Seam(s)], false, BED).unwrap();
+    assert_eq!((out.parts.len(), out.joint_pairs.len()), (2, 1));
+    assert!(out.all_watertight);
+}
+
+#[test]
+fn smart_draw_wobble_on_a_flat_face_is_not_a_face_cut() {
+    let source = prism();
+    let points: Vec<_> = (-20..=20)
+        .map(|i| {
+            let x = i as f32 / 2.;
+            Vec3::new(x, -12., 1.25 * (x * 1.6).cos())
+        })
+        .collect();
+    let s = surface_seam_from_stroke(&source, &points, Vec3::Y).unwrap();
+    assert!(s.spec.normal.dot(Vec3::Z) > 0.99);
+    assert!(s.points.iter().all(|p| p.z.abs() < 0.5));
+}
+
+#[test]
+fn smart_draw_noisy_half_section_reversed_and_near_closed() {
+    let source = prism();
+    let mut points = vec![
+        Vec3::new(-12., 0., 2.1),
+        Vec3::new(-12., -12., 1.8),
+        Vec3::new(0., -12., 2.2),
+        Vec3::new(12., -12., 1.9),
+        Vec3::new(12., 0., 2.1),
+    ];
+    let a = surface_seam_from_stroke(&source, &points, Vec3::Y).unwrap();
+    points.reverse();
+    let b = surface_seam_from_stroke(&source, &points, Vec3::Y).unwrap();
+    assert!(a.spec.normal.dot(b.spec.normal) > 0.999);
+    assert!(a.spec.origin.distance(b.spec.origin) < 0.1);
+    points.extend([
+        Vec3::new(-12., 12., 2.),
+        Vec3::new(12., 12., 2.),
+        Vec3::new(12., 0.2, 2.),
+    ]);
+    let c = surface_seam_from_stroke(&source, &points, Vec3::Y).unwrap();
+    for s in [a, b, c] {
+        assert!(s.points.iter().all(|v| (v.z - 2.).abs() < 0.5));
+        assert!(s.points.iter().any(|v| v.y > 11.9));
+    }
+}
+
+#[test]
+fn smart_draw_prefers_a_nearby_groove_but_not_a_distant_one() {
+    let mut source = prism();
+    let m = &mut source[0].mesh;
+    let base = m.v[..4].to_vec();
+    m.v.clear();
+    m.t = vec![[0, 2, 1], [0, 3, 2], [16, 17, 18], [16, 18, 19]];
+    for (i, (z, r)) in [(-16., 12.), (-2., 12.), (0., 10.), (2., 12.), (16., 12.)]
+        .into_iter()
+        .enumerate()
+    {
+        for p in &base {
+            m.v.push(Vec3::new(p.x.signum() * r, p.y.signum() * r, z));
+        }
+        if i > 0 {
+            for j in 0..4 {
+                let a = 4 * (i as u32 - 1) + j;
+                let b = 4 * (i as u32 - 1) + (j + 1) % 4;
+                m.t.extend([[a, b, b + 4], [a, b + 4, a + 4]]);
+            }
+        }
+    }
+    for (z, r, expected) in [(0.5, 10.5, 0.), (5., 12., 5.)] {
+        let points = [-10., -5., 0., 5., 10.].map(|x| Vec3::new(x, -r, z));
+        let s = surface_seam_from_stroke(&source, &points, Vec3::Y).unwrap();
+        assert!(
+            (s.spec.origin.z - expected).abs() < 0.2,
+            "{:?}",
+            s.spec.origin
+        );
+    }
+}
+
+#[test]
+fn smart_draw_refuses_tiny_disconnected_and_competing_traces() {
+    let mut source = prism();
+    let line = [-10., -5., 0., 5., 10.].map(|x| Vec3::new(x, -12., 0.));
+    let tiny = line.map(|p| Vec3::new(p.x * 0.02, p.y, p.z));
+    assert!(surface_seam_from_stroke(&source, &tiny, Vec3::Y).is_err());
+    let mut jump = line;
+    jump[3].y = 12.;
+    assert!(surface_seam_from_stroke(&source, &jump, Vec3::Y).is_err());
+    // Two equally close, overlapping rims in one mesh must not be guessed.
+    let m = &mut source[0].mesh;
+    m.v.extend_from_within(..);
+    for (i, p) in m.v.iter_mut().enumerate() {
+        p.y += if i < 8 { -0.25 } else { 0.25 };
+    }
+    m.t.extend_from_within(..);
+    for tri in &mut m.t[12..] {
+        *tri = tri.map(|i| i + 8);
+    }
+    let err = surface_seam_from_stroke(&source, &line, Vec3::Y).unwrap_err();
+    assert!(err.contains("ambiguous"), "{err}");
+}
+
+#[test]
+#[ignore = "local 3MF: set INVORA_VEGETA_3MF"]
+fn smart_draw_front_belt_alone_and_with_five_auto_seams() {
+    let path = std::env::var_os("INVORA_VEGETA_3MF").expect("set INVORA_VEGETA_3MF");
+    let source = load_parts(std::path::Path::new(&path)).unwrap();
+    let front: Vec<_> = belt_samples()[4..=12]
+        .iter()
+        .enumerate()
+        .map(|(i, &p)| p + Vec3::Z * (0.45 * (i as f32 * 2.6).sin()))
+        .collect();
+    let mut waist = surface_seam_from_stroke(&source, &front, -Vec3::X).unwrap();
+    waist.spec.id = 55;
+    eprintln!(
+        "Smart belt: {:?}, {:?}",
+        waist.spec.origin, waist.spec.normal
+    );
+    assert!(waist
+        .points
+        .iter()
+        .all(|v| (v.y - 128.).abs() < 25. && (v.z - 133.5).abs() < 2.));
+    let single = split_multi_ex(&source, &[MultiCutItem::Seam(waist.clone())], false, BED).unwrap();
+    assert_eq!((single.parts.len(), single.joint_pairs.len()), (2, 1));
+    assert!(single.all_watertight);
+    let mut seams: Vec<_> = suggest_surface_seams(&source)
+        .into_iter()
+        .map(MultiCutItem::Seam)
+        .collect();
+    assert_eq!(seams.len(), 5);
+    seams.push(MultiCutItem::Seam(waist));
+    let out = split_multi_ex(&source, &seams, false, BED).unwrap();
+    assert_eq!(
+        (out.parts.len(), out.joint_pairs.len(), out.reports.len()),
+        (7, 6, 6)
+    );
+    assert!(out.all_watertight && out.parts.iter().all(|p| p.part.mesh.is_watertight()));
+    assert!(out.reports.iter().all(|r| r.joints.len() == 1
+        && r.min_measured_wall_mm >= 1.6
+        && r.cap_gap_mm < 0.001
+        && r.volume_error_pct < 0.5));
+    assert_eq!(
+        out.joint_pairs
+            .iter()
+            .map(|p| (p.socket_part, p.peg_part))
+            .collect::<Vec<_>>(),
+        [(6, 1), (6, 2), (6, 3), (0, 4), (0, 5), (0, 6)]
+    );
+    for (i, sign) in [-1., 1.].into_iter().enumerate() {
+        let arm = &out.parts[2 + i].part.mesh.v;
+        for z in [101.0..112., 145.0..156.] {
+            assert!(arm
+                .iter()
+                .any(|v| sign * (v.y - 128.) > 40. && z.contains(&v.z)));
+        }
     }
 }
