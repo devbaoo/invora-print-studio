@@ -1,4 +1,4 @@
-import { invoke } from "@tauri-apps/api/core";
+import { Channel, invoke } from "@tauri-apps/api/core";
 import { open as openDialog, save as saveDialog } from "@tauri-apps/plugin-dialog";
 import type {
   ActionOutcomeDto,
@@ -19,6 +19,8 @@ import type {
   SplitRequestDto,
   SplitResponseDto,
   UpdateInfoDto,
+  UpdateProgress,
+  UpdateResult,
 } from "./types";
 
 export function isTauriRuntime(): boolean {
@@ -468,29 +470,34 @@ export async function revealPath(path: string): Promise<void> {
   return invoke("reveal_path_cmd", { path });
 }
 
-export async function checkForUpdates(repo?: string): Promise<UpdateInfoDto> {
-  if (!isTauriRuntime()) {
-    return {
-      current_version: MOCK_ENV.app_version,
-      latest_version: MOCK_ENV.app_version,
-      has_update: false,
-      release_url: "https://github.com/devbaoo/invora-print-studio/releases",
-      download_url: null,
-      asset_name: null,
-      release_notes: "",
-      published_at: "",
-      repo_used: repo ?? "devbaoo/invora-print-studio",
-    };
-  }
-  return invoke<UpdateInfoDto>("check_for_updates", { repo: repo ?? null });
+function requireNativeUpdate() {
+  if (!isTauriRuntime()) throw new Error('In-app updates require the Windows release.');
 }
 
-export async function applyUpdate(downloadUrl: string, assetName: string): Promise<ActionOutcomeDto> {
-  if (!isTauriRuntime()) {
-    return { ok: true, message: "Demo mode: update skipped.", paths: [] };
-  }
-  return invoke<ActionOutcomeDto>("apply_update", { downloadUrl, assetName });
+export async function openUpdatePage() {
+  requireNativeUpdate();
+  return invoke<void>('open_update_page');
 }
+
+export const updateHost = {
+  async check() {
+    requireNativeUpdate();
+    return invoke<UpdateInfoDto>('check_for_updates');
+  },
+  async result() {
+    if (!isTauriRuntime()) return null;
+    return invoke<UpdateResult | null>('get_update_result');
+  },
+  async stage(expectedVersion: string, progress: (event: UpdateProgress) => void) {
+    requireNativeUpdate();
+    const onProgress = new Channel<UpdateProgress>(progress);
+    return invoke<ActionOutcomeDto>('apply_update', { expectedVersion, onProgress });
+  },
+  async restart(expectedVersion: string) {
+    requireNativeUpdate();
+    return invoke<ActionOutcomeDto>('restart_update', { expectedVersion });
+  },
+};
 
 // --- Browser preview mock helpers (only used when running Vite outside Tauri) ---
 function makeDemoBox(

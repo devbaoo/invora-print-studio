@@ -1,4 +1,5 @@
-import React, { useCallback, useEffect, useMemo, useRef, useState } from "react";
+import React, { useCallback, useEffect, useMemo, useRef, useState, useSyncExternalStore } from "react";
+import { createUpdater } from './lib/updater';
 import { PrintBasis } from './components/PrintBasis';
 import { useLayoutProfile } from './lib/useLayoutProfile';
 import { CanvasTools, ShortcutSearch } from "./components/StudioChrome";
@@ -23,8 +24,7 @@ import {
   Upload,
 } from "lucide-react";
 import {
-  applyUpdate,
-  checkForUpdates,
+  updateHost,
   computeCost,
   exportPreset,
   exportSplit,
@@ -62,7 +62,6 @@ import {
   type SplitRequestDto,
   type MultiSplitResponseDto,
   type ThemeMode,
-  type UpdateInfoDto,
   type ViewportTool,
   type WorkflowTab,
 } from "./lib/types";
@@ -159,14 +158,16 @@ export function App() {
   const [busyAction, setBusyAction] = useState(false);
   const [dragOver, setDragOver] = useState(false);
 
-  const [update, setUpdate] = useState<UpdateInfoDto | null>(null);
-  const [checkingUpdate, setCheckingUpdate] = useState(false);
-  const [updating, setUpdating] = useState(false);
+  const [updater] = useState(() => createUpdater(updateHost));
+  const updateState = useSyncExternalStore(updater.subscribe, updater.snapshot, updater.snapshot);
+  const update = updateState.info;
 
   const [toasts, setToasts] = useState<ToastItem[]>([]);
   const toastSeq = useRef(1);
 
   const t = COPY[lang];
+  const updateStatus = updateState.busy === 'restart' ? t.install.restarting : updateState.ready ? t.install.ready :
+    updateState.busy === 'download' ? t.install.updating : t.install.updateAvailable;
   const reviewing = activeTab === 'split' && showSplitView && splitResult !== null;
   const drawing = tool === 'brush' || tool === 'seam';
   const draftActive = drawing && brushDraft.hasStrokes;
@@ -305,36 +306,14 @@ export function App() {
       .catch((err) => pushToast("err", String(err)));
   }, [pushToast]);
 
-  // Silent background update check (offline / up-to-date => no UI noise)
+  useEffect(() => { if (isTauriRuntime()) void updater.initialize(); }, [updater]);
+  const notifiedUpdate = useRef(false);
   useEffect(() => {
-    checkForUpdates()
-      .then(setUpdate)
-      .catch(() => {});
-  }, []);
-
-  const handleCheckUpdates = useCallback(async () => {
-    setCheckingUpdate(true);
-    try {
-      const info = await checkForUpdates();
-      setUpdate(info);
-      if (!info.has_update) pushToast("ok", COPY[lang].install.upToDate);
-    } catch (err) {
-      pushToast("err", String(err));
-    } finally {
-      setCheckingUpdate(false);
-    }
-  }, [lang, pushToast]);
-
-  const handleApplyUpdate = useCallback(async () => {
-    if (!update?.download_url) return;
-    setUpdating(true);
-    try {
-      await applyUpdate(update.download_url, update.asset_name ?? "invora-print-studio.exe");
-    } catch (err) {
-      pushToast("err", String(err));
-      setUpdating(false);
-    }
-  }, [update, pushToast]);
+    const result = updateState.previous;
+    if (notifiedUpdate.current || !result) return;
+    notifiedUpdate.current = true;
+    pushToast(result.ok ? 'ok' : 'err', `${result.ok ? t.install.previousOk : t.install.previousFailed} · v${result.version}`);
+  }, [updateState.previous, pushToast, t]);
 
   const handleOpenPath = useCallback(
     async (filePath: string) => {
@@ -896,7 +875,7 @@ export function App() {
         </nav>
         <div className="studio-controls">
           {update?.has_update && <button type="button" className="studio-update" onClick={() => navigate('install')}
-            title={`${t.install.updateAvailable} · v${update.latest_version}`} aria-label={t.install.updateAvailable}><Download/></button>}
+            title={`${updateStatus} · v${update.latest_version}`} aria-label={updateStatus}><Download/></button>}
           <button type="button" onClick={() => setSearchOpen(true)} aria-label={t.solidcraft.shortcutsCard} title={t.solidcraft.shortcutsCard + ' (S)'}><Keyboard/></button>
           <button type="button" className="studio-locale" onClick={() => setLang(lang === 'vi' ? 'en' : 'vi')}
             aria-label={lang === 'vi' ? 'Switch to English' : 'Chuyển sang Tiếng Việt'} title={lang === 'vi' ? 'English' : 'Tiếng Việt'}>{lang.toUpperCase()}</button>
@@ -1047,11 +1026,10 @@ export function App() {
                 env={env}
                 lang={lang}
                 onRevealPath={(p) => void revealPath(p)}
-                update={update}
-                checking={checkingUpdate}
-                updating={updating}
-                onCheckUpdates={() => void handleCheckUpdates()}
-                onApplyUpdate={() => void handleApplyUpdate()}
+                updater={updater}
+                updateState={updateState}
+                restartBlocked={loading || splitting || slicing || busyAction || profile.busy || sourceBusy}
+                desktop={isTauriRuntime()}
               />
             ) : !model ? (
               <div className="h-full flex flex-col items-center justify-center text-center px-2 space-y-4">

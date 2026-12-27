@@ -1,6 +1,6 @@
 [package]
 name = "invora-print-studio-app"
-version = "0.7.0"
+version = "0.7.1"
 description = "Invora Print Studio — Precision 3D Print Prep, Joint Splitting & Costing for Creality SPARKX i7"
 authors = ["Invora"]
 edition = "2021"
@@ -27,6 +27,11 @@ serde = { version = "1", features = ["derive"] }
 serde_json = "1"
 glam = "0.29"
 ureq = { version = "2", features = ["json"] }
+sha2 = "0.11"
+tempfile = "3"
+same-file = "1"
+getrandom = "0.4"
+windows-sys = { version = "0.61", features = ["Win32_Foundation", "Win32_Security", "Win32_Storage_FileSystem", "Win32_System_Threading", "Win32_UI_Shell", "Win32_UI_WindowsAndMessaging"] }
 invora-print-studio = { path = ".." }
 
 [profile.release]

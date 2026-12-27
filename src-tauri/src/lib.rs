@@ -19,6 +19,7 @@ use std::sync::Mutex;
 use tauri::{ipc::Response, State};
 
 mod geometry;
+mod updater;
 mod layout;
 use layout::{analyze_output, finish_analysis, AnalysisTarget, SplitAnalysisDto};
 #[cfg(test)]
@@ -86,6 +87,8 @@ pub struct EnvironmentDto {
     pub catalog: Vec<CatalogItemDto>,
     pub samples: Vec<SampleFileDto>,
     pub app_version: String,
+    pub exe_path: String,
+    pub log_path: String,
 }
 
 #[derive(Debug, Clone, Serialize)]
@@ -733,6 +736,8 @@ fn get_environment(state: State<'_, Mutex<AppState>>) -> Result<EnvironmentDto, 
         catalog,
         samples: discover_sample_files(),
         app_version: env!("CARGO_PKG_VERSION").to_string(),
+        exe_path: updater::exe_path(),
+        log_path: updater::log_path().display().to_string(),
     })
 }
 
@@ -1472,176 +1477,6 @@ fn reveal_path_cmd(path: String) -> Result<(), String> {
     reveal_in_explorer(Path::new(&path))
 }
 
-#[derive(Debug, Clone, Serialize)]
-pub struct UpdateInfoDto {
-    pub current_version: String,
-    pub latest_version: String,
-    pub has_update: bool,
-    pub release_url: String,
-    pub download_url: Option<String>,
-    pub asset_name: Option<String>,
-    pub release_notes: String,
-    pub published_at: String,
-    pub repo_used: String,
-}
-
-const DEFAULT_REPO: &str = "devbaoo/invora-print-studio";
-const FALLBACK_REPO: &str = "devbaoo/sparkx-preset-drop";
-
-fn http_agent() -> ureq::Agent {
-    ureq::AgentBuilder::new()
-        .user_agent(concat!("invora-print-studio/", env!("CARGO_PKG_VERSION")))
-        .timeout(std::time::Duration::from_secs(120))
-        .build()
-}
-
-/// Numeric `major.minor.patch` tuple; a leading `v` and any `-pre`/`+build` suffix are ignored.
-fn parse_version(v: &str) -> (u64, u64, u64) {
-    let core = v.trim().trim_start_matches(['v', 'V']);
-    let core = core.split(['-', '+']).next().unwrap_or("");
-    let mut it = core.split('.').map(|p| p.parse::<u64>().unwrap_or(0));
-    (
-        it.next().unwrap_or(0),
-        it.next().unwrap_or(0),
-        it.next().unwrap_or(0),
-    )
-}
-
-fn fetch_latest_release(repo: &str) -> Result<serde_json::Value, Box<ureq::Error>> {
-    http_agent()
-        .get(&format!("https://api.github.com/repos/{repo}/releases/latest"))
-        .set("Accept", "application/vnd.github+json")
-        .call()?
-        .into_json::<serde_json::Value>()
-        .map_err(|e| Box::new(ureq::Error::from(e)))
-}
-
-#[tauri::command]
-async fn check_for_updates(repo: Option<String>) -> Result<UpdateInfoDto, String> {
-    tauri::async_runtime::spawn_blocking(move || {
-        let primary = repo.unwrap_or_else(|| DEFAULT_REPO.to_string());
-        let (repo_used, release) = match fetch_latest_release(&primary) {
-            Ok(r) => (primary, r),
-            Err(e) if matches!(*e, ureq::Error::Status(404, _)) && primary != FALLBACK_REPO => {
-                let r = fetch_latest_release(FALLBACK_REPO)
-                    .map_err(|e| format!("Không kiểm tra được bản cập nhật: {e}"))?;
-                (FALLBACK_REPO.to_string(), r)
-            }
-            Err(e) => return Err(format!("Không kiểm tra được bản cập nhật: {e}")),
-        };
-
-        let str_of = |k: &str| release[k].as_str().unwrap_or_default().to_string();
-        let current_version = env!("CARGO_PKG_VERSION").to_string();
-        let latest_version = str_of("tag_name").trim_start_matches(['v', 'V']).to_string();
-
-        let exes: Vec<(&str, &str)> = release["assets"]
-            .as_array()
-            .map(|a| a.iter().collect::<Vec<_>>())
-            .unwrap_or_default()
-            .into_iter()
-            .filter_map(|a| Some((a["name"].as_str()?, a["browser_download_url"].as_str()?)))
-            .filter(|(n, _)| n.to_lowercase().ends_with(".exe"))
-            .collect();
-        let best = exes
-            .iter()
-            .find(|(n, _)| n.eq_ignore_ascii_case("invora-print-studio.exe"))
-            .or(exes.first());
-
-        Ok(UpdateInfoDto {
-            has_update: parse_version(&latest_version) > parse_version(&current_version),
-            current_version,
-            latest_version,
-            release_url: str_of("html_url"),
-            download_url: best.map(|(_, u)| u.to_string()),
-            asset_name: best.map(|(n, _)| n.to_string()),
-            release_notes: str_of("body"),
-            published_at: str_of("published_at"),
-            repo_used,
-        })
-    })
-    .await
-    .map_err(|e| format!("Update task error: {e}"))?
-}
-
-#[cfg(windows)]
-fn download_update(download_url: &str, dest: &Path) -> Result<(), String> {
-    use std::io::Read;
-    let resp = http_agent()
-        .get(download_url)
-        .call()
-        .map_err(|e| format!("Tải bản cập nhật thất bại: {e}"))?;
-    let mut buf = Vec::new();
-    resp.into_reader()
-        .take(512 * 1024 * 1024)
-        .read_to_end(&mut buf)
-        .map_err(|e| format!("Tải bản cập nhật thất bại: {e}"))?;
-    if buf.len() < 100 * 1024 || !buf.starts_with(b"MZ") {
-        return Err("File tải về không phải bản cài đặt hợp lệ (.exe).".to_string());
-    }
-    std::fs::write(dest, &buf).map_err(|e| format!("Không ghi được file tạm: {e}"))
-}
-
-const UPDATE_SCRIPT: &str = r#"param([int]$ProcId, [string]$Src, [string]$Dst)
-try { Wait-Process -Id $ProcId -Timeout 60 -ErrorAction SilentlyContinue } catch {}
-for ($i = 0; $i -lt 30; $i++) {
-  try { Move-Item -LiteralPath $Src -Destination $Dst -Force -ErrorAction Stop; break }
-  catch { Start-Sleep -Milliseconds 500 }
-}
-Start-Process -FilePath $Dst
-"#;
-
-#[tauri::command]
-async fn apply_update(
-    app: tauri::AppHandle,
-    download_url: String,
-    asset_name: String,
-) -> Result<ActionOutcomeDto, String> {
-    #[cfg(not(windows))]
-    {
-        let _ = (app, download_url, asset_name);
-        Err("Tự động cập nhật chỉ hỗ trợ Windows.".to_string())
-    }
-    #[cfg(windows)]
-    {
-        use std::os::windows::process::CommandExt;
-        const DETACHED_PROCESS: u32 = 0x0000_0008;
-        const CREATE_NO_WINDOW: u32 = 0x0800_0000;
-
-        if !download_url.starts_with("https://") || !asset_name.to_lowercase().ends_with(".exe") {
-            return Err("Nguồn cập nhật không hợp lệ.".to_string());
-        }
-        let pid = std::process::id();
-        let exe = std::env::current_exe().map_err(|e| e.to_string())?;
-        let tmp = std::env::temp_dir();
-        let new_exe = tmp.join(format!("invora_update_{pid}.exe"));
-        let script = tmp.join("invora_apply_update.ps1");
-
-        let (dl_url, dl_path) = (download_url, new_exe.clone());
-        tauri::async_runtime::spawn_blocking(move || download_update(&dl_url, &dl_path))
-            .await
-            .map_err(|e| format!("Update task error: {e}"))??;
-
-        std::fs::write(&script, UPDATE_SCRIPT).map_err(|e| format!("Không ghi được script: {e}"))?;
-        std::process::Command::new("powershell")
-            .args(["-NoProfile", "-ExecutionPolicy", "Bypass", "-WindowStyle", "Hidden", "-File"])
-            .arg(&script)
-            .args(["-ProcId", &pid.to_string(), "-Src"])
-            .arg(&new_exe)
-            .arg("-Dst")
-            .arg(&exe)
-            .creation_flags(DETACHED_PROCESS | CREATE_NO_WINDOW)
-            .spawn()
-            .map_err(|e| format!("Không chạy được trình cập nhật: {e}"))?;
-
-        app.exit(0);
-        Ok(ActionOutcomeDto {
-            ok: true,
-            message: "Đang cập nhật và khởi động lại…".to_string(),
-            paths: vec![],
-        })
-    }
-}
-
 /// Records a fatal startup error in `%LOCALAPPDATA%\Invora\startup.log` and, on Windows,
 /// shows a message box (the release build has no console under `windows_subsystem = "windows"`).
 fn report_startup_error(msg: &str) {
@@ -1670,6 +1505,15 @@ fn report_startup_error(msg: &str) {
 pub fn run() {
     let result = tauri::Builder::default()
         .plugin(tauri_plugin_dialog::init())
+        .manage(updater::Updater::new())
+        .on_window_event(|window, event| {
+            use tauri::Manager;
+            if let tauri::WindowEvent::CloseRequested { api, .. } = event {
+                if window.state::<updater::Updater>().restarting() {
+                    api.prevent_close();
+                }
+            }
+        })
         .manage(Mutex::new(AppState::default()))
         .invoke_handler(tauri::generate_handler![
             get_environment,
@@ -1690,8 +1534,11 @@ pub fn run() {
             run_slicer_cmd,
             save_prices_cmd,
             reveal_path_cmd,
-            check_for_updates,
-            apply_update,
+            updater::open_update_page,
+            updater::check_for_updates,
+            updater::apply_update,
+            updater::restart_update,
+            updater::get_update_result,
         ])
         .run(tauri::generate_context!());
     if let Err(e) = result {

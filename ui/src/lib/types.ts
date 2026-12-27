@@ -163,6 +163,8 @@ export interface EnvironmentDto {
   catalog: CatalogItemDto[];
   samples: SampleFileDto[];
   app_version: string;
+  exe_path?: string;
+  log_path?: string;
 }
 
 export interface PreviewPartDto {
@@ -463,4 +465,22 @@ export interface UpdateInfoDto {
   release_notes: string;
   published_at: string;
   repo_used: string;
+  asset_size?: number | null;
+  sha256?: string | null;
+  supported?: boolean;
+  exe_path?: string;
+  log_path?: string;
+}
+
+export interface UpdateProgress {
+  phase: 'checking' | 'downloading' | 'verifying' | 'preparing' | 'ready';
+  downloaded: number;
+  total: number | null;
+}
+
+export interface UpdateResult {
+  ok: boolean;
+  version: string;
+  message: string;
+  log_path: string;
 }
