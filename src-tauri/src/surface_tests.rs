@@ -94,8 +94,7 @@ fn invalid_seams_and_mixed_modes_are_not_silently_downgraded() {
     ));
 }
 
-#[test]
-fn smart_ring_returns_closed_surface_knots_and_never_silently_downgrades() {
+fn cube() -> [PartMesh; 1] {
     let solid = Mesh {
         v: (0..8)
             .map(|i| Vec3::new((i & 1) as f32, ((i >> 1) & 1) as f32, (i >> 2) as f32) * 60.)
@@ -115,13 +114,19 @@ fn smart_ring_returns_closed_surface_knots_and_never_silently_downgrades() {
             [1, 7, 5],
         ],
     };
-    let body = [PartMesh {
+    [PartMesh {
         name: "test".into(),
         mesh: solid,
-    }];
+    }]
+}
+
+#[test]
+fn smart_ring_returns_closed_surface_knots_and_never_silently_downgrades() {
+    let body = cube();
     let stroke = [2., 14., 26., 38., 50., 58.].map(|x| Vec3::new(x, 0., 30.));
     for intent in ["complete", "auto"] {
-        let dto = drawn_cut(&body, &stroke, &[-Vec3::Y; 6], Vec3::Y, None, intent).unwrap();
+        // No separate gestures reported: the whole draft is one stroke, as before.
+        let dto = drawn_cut(&body, &stroke, &[-Vec3::Y; 6], Vec3::Y, None, intent, &[]).unwrap();
         assert!(dto.closed_contour && dto.stroke_kind.as_deref() == Some("seam"));
         assert!(dto.stroke.as_ref().unwrap().iter().any(|p| p[1] > 30.));
         let (surface, cuts) = cut_items(vec![dto]).unwrap();
@@ -143,6 +148,7 @@ fn smart_ring_returns_closed_surface_knots_and_never_silently_downgrades() {
         Vec3::Y,
         Some(false),
         "legacy",
+        &[],
     )
     .unwrap();
     assert_eq!(legacy.stroke_kind.as_deref(), Some("ring"));
@@ -151,10 +157,76 @@ fn smart_ring_returns_closed_surface_knots_and_never_silently_downgrades() {
         mesh: tetra(0.),
     }];
     let line = vec![Vec3::ZERO, Vec3::X, Vec3::Y, Vec3::Z];
-    let e = drawn_cut(&input, &line, &[], Vec3::Y, Some(false), "complete").unwrap_err();
+    let e = drawn_cut(&input, &line, &[], Vec3::Y, Some(false), "complete", &[]).unwrap_err();
     assert!(e.starts_with("seam::loop:"));
-    assert!(drawn_cut(&input, &line, &[], Vec3::Y, Some(false), "exact").is_err());
-    assert!(drawn_cut(&input, &line, &[], Vec3::Y, None, "bad").is_err());
+    assert!(drawn_cut(&input, &line, &[], Vec3::Y, Some(false), "exact", &[]).is_err());
+    assert!(drawn_cut(&input, &line, &[], Vec3::Y, None, "bad", &[]).is_err());
+}
+
+// What the viewport sends: the flattened points plus every gesture on its own.
+fn drawn(
+    body: &[PartMesh],
+    strokes: &[Vec<Vec3>],
+    view: Vec3,
+    intent: &str,
+) -> Result<CutSpecDto, String> {
+    let pts: Vec<_> = strokes.concat();
+    drawn_cut(body, &pts, &vec![-Vec3::Y; pts.len()], view, None, intent, strokes)
+}
+
+fn assert_splits_into_two(body: &[PartMesh], dto: CutSpecDto) {
+    assert!(dto.closed_contour && dto.stroke_kind.as_deref() == Some("seam"));
+    let (surface, cuts) = cut_items(vec![dto]).unwrap();
+    let result = split_multi_ex(body, &cuts, false, BED).unwrap();
+    let (preview, output) = prepare_multi(result, surface, true, 2).unwrap();
+    assert_eq!((preview.part_count, preview.reports.len(), output.parts.len()), (2, 1, 2));
+}
+
+#[test]
+fn separate_strokes_align_into_one_seam_instead_of_being_bridged() {
+    let body = cube();
+    // Front stroke, then (after turning the model) a reversed back stroke, 40 mm of skin apart.
+    let front: Vec<_> = [6., 14., 22., 30., 38., 46.]
+        .map(|x| Vec3::new(x, 0., 30. + 0.3 * (x * 0.7).sin()))
+        .to_vec();
+    let back: Vec<_> = [46., 38., 30., 22., 14., 6.]
+        .map(|x| Vec3::new(x, 60., 30.2 + 0.3 * (x * 0.9).cos()))
+        .to_vec();
+    // Read as one path these two strokes look like a closed contour. They are two gestures.
+    for intent in ["complete", "auto"] {
+        let dto = drawn(&body, &[front.clone(), back.clone()], Vec3::Y, intent).unwrap();
+        let knots = dto.stroke.clone().unwrap();
+        assert!(knots.iter().any(|p| p[1] < 1.) && knots.iter().any(|p| p[1] > 59.));
+        assert!(knots.iter().all(|p| (p[2] - 30.).abs() < 1.));
+        assert_splits_into_two(&body, dto);
+    }
+    // Auto also completes strokes that read as one open line on a single face.
+    let left: Vec<_> = [4., 8., 12., 16., 20., 24.].map(|x| Vec3::new(x, 0., 30.)).to_vec();
+    let right: Vec<_> = [56., 52., 48., 44., 40., 36.].map(|x| Vec3::new(x, 0., 30.)).to_vec();
+    for intent in ["complete", "auto"] {
+        let dto = drawn(&body, &[left.clone(), right.clone()], Vec3::Y, intent).unwrap();
+        assert!(dto.stroke.as_ref().unwrap().iter().any(|p| p[1] > 59.));
+        assert_splits_into_two(&body, dto);
+    }
+    // Two face-on strokes whose first and last points happen to sit < 15 mm apart
+    // must still complete as a surface seam in `auto`, not a bridged legacy patch.
+    let face_a = [6., 18., 30., 42.].map(|x| Vec3::new(x, 0., 29.6)).to_vec();
+    let face_b = [44., 32., 20., 8.].map(|x| Vec3::new(x, 0., 30.4)).to_vec();
+    let multi_face = drawn(&body, &[face_a, face_b], Vec3::Y, "auto").unwrap();
+    assert_splits_into_two(&body, multi_face);
+}
+
+#[test]
+fn two_tiny_specks_with_a_huge_gap_are_refused_not_bridged() {
+    let body = cube();
+    let speck = |x: f32| (0..3).map(|i| Vec3::new(x + i as f32, 0., 30.)).collect::<Vec<_>>();
+    for intent in ["complete", "auto"] {
+        let e = drawn(&body, &[speck(4.), speck(54.)], Vec3::Y, intent).unwrap_err();
+        assert!(e.starts_with("seam::loop:"), "{intent}: {e}");
+    }
+    // The same two places bridged into one stroke would have been drawn all along the face.
+    let one: Vec<_> = speck(4.).into_iter().chain(speck(54.)).collect();
+    assert!(drawn(&body, &[one], Vec3::Y, "complete").is_ok());
 }
 
 fn tetra(dx: f32) -> Mesh {

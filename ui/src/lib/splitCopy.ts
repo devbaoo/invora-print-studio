@@ -39,7 +39,7 @@ export function splitCopy(lang: Lang) {
     suggest: vi ? 'Gợi ý tự động' : 'Auto suggest',
     draw: vi ? 'Vẽ đường' : 'Draw seam',
     empty: vi ? 'Tìm đường cắt theo bề mặt hoặc tự vẽ trên mô hình.' : 'Find seams automatically or draw one on the model.',
-    drawing: vi ? 'Kéo một nét ngang mặt trước rồi chọn Thêm đường cắt để tự khép vòng. Muốn vẽ chính xác, đặt ít nhất 4 điểm rồi bấm lại điểm đầu.' : 'Drag across the front, then choose Add cut to complete the loop. For precise placement, click at least 4 points and click the first again.',
+    drawing: vi ? 'Kéo một hoặc nhiều nét quanh khớp: được xoay mô hình, nhấc chuột hoặc vẽ ngược chiều giữa các nét. Chọn Thêm đường cắt để tự căn chỉnh và khép vòng. Muốn vẽ chính xác, đặt ít nhất 4 điểm rồi bấm lại điểm đầu.' : 'Drag one or more strokes around the joint. Rotate the model, lift the mouse or draw in either direction between strokes. Choose Add cut to align and close the loop automatically. For precise placement, click at least 4 points and click the first again.',
     mixed: vi ? 'Mặt phẳng và mảng không cắt chung với đường bề mặt. Chọn đường không dùng rồi bỏ chọn “Dùng đường này”.' : 'Planes and patches cannot run with seams. Select the unused cut and uncheck “Include this cut”.',
     count: (n: number, surface: boolean) => vi ? `${n} đường ${surface ? 'theo bề mặt' : 'cắt'}` : `${n} ${surface ? 'surface seam' : 'cut'}${n === 1 ? '' : 's'}`,
     hide: vi ? 'Ẩn' : 'Hide', show: vi ? 'Hiện' : 'Show',

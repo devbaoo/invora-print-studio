@@ -1,7 +1,7 @@
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
 import type { CutSpecDto, MultiSplitResponseDto } from '../src/lib/types.ts';
-import { strokeIntent, strokeGeometry, createSplitSession, canExport, cutMode, inspectPair, toggleHidden, withSourceStroke, sourceStroke, leavesDraft, openInitialDocument, readLayout, matchesBasis } from '../src/lib/splitSession.ts';
+import { strokeIntent, strokeGeometry, minDraftPoints, createSplitSession, canExport, cutMode, inspectPair, toggleHidden, withSourceStroke, sourceStroke, leavesDraft, openInitialDocument, readLayout, matchesBasis } from '../src/lib/splitSession.ts';
 
 const seam: CutSpecDto = {
   id: 2, label: 'Neck', enabled: true, origin: [0, 0, 0], normal: [0, 0, 1], radius_mm: null,
@@ -25,6 +25,15 @@ test('single ring and extra waist strokes produce one editable surface seam with
   assert.equal(strokeIntent([plane], false, false), 'legacy');
   assert.deepEqual(strokeGeometry(plane,[[1,2,3]],[[1,0,0]]).stroke, [[1,2,3]]);
 });
+test('an open drag completes from three points; only a deliberate loop or a legacy cut needs four', () => {
+  assert.deepEqual((['complete', 'auto', 'exact', 'legacy'] as const).map(minDraftPoints), [3, 3, 4, 4]);
+  assert.equal(minDraftPoints(strokeIntent([], true, false)), 3);
+  assert.equal(minDraftPoints(strokeIntent([seam], true, false)), 3);
+  assert.equal(minDraftPoints(strokeIntent([seam], false, null)), 3);
+  assert.equal(minDraftPoints(strokeIntent([], true, true)), 4, 'a closed loop keeps its 4-point minimum');
+  assert.equal(minDraftPoints(strokeIntent([plane], false, null)), 4, 'plane and patch workflows are unchanged');
+});
+
 const result = {
   result_id: 7, part_count: 2, all_watertight: true,
   preview_parts: [{part_index: 0}, {part_index: 1}],

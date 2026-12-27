@@ -52,6 +52,11 @@ export function strokeIntent(cuts: CutSpecDto[], seamTool: boolean, closed: bool
   return mode === 'empty' && closed === null ? 'auto' : 'complete';
 }
 
+/** An open drag completes itself from 3 points. A deliberate closed loop keeps its 4-point minimum. */
+export function minDraftPoints(intent: StrokeIntent) {
+  return intent === 'exact' || intent === 'legacy' ? 4 : 3;
+}
+
 export function strokeGeometry(spec: CutSpecDto, points: CutSpecDto['stroke'], normals: CutSpecDto['stroke_normals']) {
   // The fitted ring has its own sampling and no longer corresponds to brush normals.
   return spec.stroke_kind === 'seam'

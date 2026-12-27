@@ -301,6 +301,7 @@ export async function strokeToCut(
   closedContour: boolean | null = null,
   intent: StrokeIntent = 'legacy',
   lang: Lang = 'vi',
+  strokes?: [number, number, number][][],
 ): Promise<CutSpecDto> {
   if (!isTauriRuntime()) {
     if (intent === 'exact' || intent === 'complete') requireDesktop();
@@ -322,7 +323,7 @@ export async function strokeToCut(
     };
   }
   const before = revision;
-  const cut = await invoke<CutSpecDto>("stroke_to_cut_cmd", { points, normals, viewDir, closedContour, intent, modelId })
+  const cut = await invoke<CutSpecDto>("stroke_to_cut_cmd", { points, normals, viewDir, closedContour, intent, modelId, strokes })
     .catch(err => { throw SplitError.from(err, lang); });
   if (before !== revision) throw staleResult();
   return cut;

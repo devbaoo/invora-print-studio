@@ -118,13 +118,15 @@ export function draftConflict(error: {cutIds: readonly number[]} | null | undefi
   return drawing && hasPoints && error?.cutIds.length === 0;
 }
 
-/** Only bridge the small endpoint mismatch of two consecutive brush gestures. */
-export function draftGap(paths: {cad: Point[]}[]) {
-  for (let i=1; i<paths.length; i++) {
-    const a = paths[i-1].cad.at(-1), b = paths[i].cad[0];
-    if (!a || !b || Math.hypot(a[0]-b[0], a[1]-b[1], a[2]-b[2]) > 2) return i;
-  }
-  return null;
+/** Every gesture stays its own stroke. Gaps, rotations and reversed strokes are aligned by the
+ * engine, which measures each stroke along its own length and never bridges the space between. */
+export function draftPayload(paths: {cad: Point[]; nrm: Point[]}[]) {
+  const segs = paths.filter(s => s.cad.length);
+  return {
+    points: segs.flatMap(s => s.cad),
+    normals: segs.flatMap(s => s.nrm),
+    strokes: segs.map(s => [...s.cad]),
+  };
 }
 
 /** An unusually long jump on a rejected trace may have landed on another limb. */

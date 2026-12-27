@@ -13,7 +13,7 @@ mod seam_seat;
 mod seam_sweep;
 pub use splitter::surface::{
     arrange_surface_parts, suggest_surface_seams, surface_seam_from_points, surface_seam_from_stroke,
-    SurfaceSeam,
+    surface_seam_from_strokes, SurfaceSeam,
 };
 pub mod validator;
 

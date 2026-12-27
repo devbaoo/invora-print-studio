@@ -3,9 +3,10 @@ import * as THREE from "three";
 import { Grid3x3, Layers, Maximize2, Home, Plus, Minus, RotateCcw, Check, X, Crosshair } from "lucide-react";
 import { navigationMode, zoomAt, orbitAt, panBy, frame, frameExploded, frameJoint } from "../lib/studioCamera.ts";
 import {
-  canSubmitSeam, changeKnot, coverageOrder, createDraftHistory, draftConflict, draftGap, draftSurface, endsDrag, strokeJump,
+  canSubmitSeam, changeKnot, coverageOrder, createDraftHistory, draftConflict, draftPayload, draftSurface, endsDrag, strokeJump,
   explodeOffset, guideState, jointPair, knotRadiusPx, surfacePicker, toCad, toScene, visibleJoint, type Offset,
 } from "../lib/studioGeometry.ts";
+import { minDraftPoints, strokeIntent } from "../lib/splitSession.ts";
 import { seamName, partName } from "../lib/splitCopy";
 import type { SplitReportDto } from "../lib/types";
 import type { BrushAction } from "../lib/shortcuts.ts";
@@ -46,6 +47,7 @@ interface Viewport3DProps {
     viewDir: [number, number, number],
     closedContour?: boolean | null,
     kind?: "seam",
+    strokes?: [number, number, number][][],
   ) => Promise<boolean>;
   onSelectCut?: (id: number | null) => void;
   isolatedPart?: number | null;
@@ -351,27 +353,19 @@ export const Viewport3D: React.FC<Viewport3DProps> = ({
   const confirmDraft = async () => {
     if (submitting.current || !onBrushStroke) return;
     const draft = draftStrokesRef.current;
-    const segs = draft.filter(s=>s.cad.length);
-    const gap = draftGap(segs);
-    if (gap !== null && (tool === 'seam' || brushShape !== 'patch')) {
-      setWarning(vi ? `Nét ${gap} và ${gap+1} cách nhau quá xa. Hoàn tác rồi vẽ tiếp từ cuối nét trước.`
-        : `Strokes ${gap} and ${gap+1} are too far apart. Undo and continue from the previous endpoint.`);
-      return;
-    }
-    const cadPts = segs.flatMap(s=>s.cad);
-    const cadNrms = segs.flatMap(s=>s.nrm);
+    const {points:cadPts,normals:cadNrms,strokes} = draftPayload(draft);
     const isSeam = tool==='seam';
     if (isSeam && closedRef.current && !canSubmitSeam(cadPts,true)) {
       setWarning(vi?'Đặt 4–128 điểm khác nhau rồi bấm điểm đầu để khép kín.':'Place 4–128 distinct points, then click the first to close.');
       return;
     }
-    if (cadPts.length<4) return onBrushTooShort?.();
-    const v = cameraRef.current!.getWorldDirection(new THREE.Vector3());
     const closedArg = isSeam ? closedRef.current : brushShape==='auto' ? null : brushShape==='patch';
+    if (cadPts.length<minDraftPoints(strokeIntent(cutSpecs,isSeam,closedArg))) return onBrushTooShort?.();
+    const v = cameraRef.current!.getWorldDirection(new THREE.Vector3());
     submitting.current=true;
     setBusy(true);
     try {
-      const ok=await onBrushStroke(cadPts,cadNrms,cadDir(v),closedArg,isSeam?'seam':undefined);
+      const ok=await onBrushStroke(cadPts,cadNrms,cadDir(v),closedArg,isSeam?'seam':undefined,strokes);
       if (ok && draftStrokesRef.current===draft) clearDraft();
     } catch (e) { setWarning(String(e)); }
     finally { submitting.current=false; setBusy(false); }
@@ -1122,7 +1116,7 @@ export const Viewport3D: React.FC<Viewport3DProps> = ({
       pointerId:number; button:number; x:number;y:number; lastX:number;lastY:number; dragged:boolean;
       mode: ReturnType<typeof navigationMode>; pivot:THREE.Vector3;
       start:Pick; cut?:CutSpecDto; role?:GizmoRole; node?:number;
-      patch?:Partial<CutSpecDto>; stroke?:DraftSeg; previous:DraftSeg[]; brush?:BrushMode;
+      patch?:Partial<CutSpecDto>; stroke?:DraftSeg; committed?:DraftSeg[]; previous:DraftSeg[]; brush?:BrushMode;
     };
     let press:Press|null=null, raf=0;
     let previousMiddle:{time:number; x:number;y:number}|null=null;
@@ -1153,10 +1147,12 @@ export const Viewport3D: React.FC<Viewport3DProps> = ({
         } else if (start.gizmo) {
           d.role=start.gizmo.object.userData.gizmoRole;
           d.cut=state.selected;
-        } else if (state.drawing && (state.tool==='brush' || (start.hit && !closedRef.current))) {
+        } else if (state.drawing && (state.tool==='brush' || !closedRef.current)) {
+          // A seam drag may begin just outside the silhouette; hits are collected once it crosses the model.
           state.onClearSplitError?.();
           d.brush=state.tool==='seam' ? 'draw' : state.brushMode;
           d.stroke={...segment(), freehand:true};
+          d.committed=[];
         }
       }
       press=d;
@@ -1165,7 +1161,17 @@ export const Viewport3D: React.FC<Viewport3DProps> = ({
     };
     const draw=(d:Press,e:PointerEvent)=>{
       const hit=hitOnModel(rayAt(e));
-      if (!hit || !d.stroke) return;
+      if (!d.stroke) return;
+      if (!hit) {
+        // Leaving the model silhouette breaks the stroke so re-entering never draws a chord across empty air.
+        if (d.brush !== 'erase' && d.stroke.cad.length > 0) {
+          if (d.stroke.cad.length > 1) d.committed?.push(d.stroke);
+          d.stroke = {...segment(), freehand:true};
+          draftStrokesRef.current = [...d.previous, ...(d.committed ?? [])];
+          live.current.refreshDraft();
+        }
+        return;
+      }
       if (d.brush==='erase') {
         const segs:DraftSeg[]=[];
         let changed=false;
@@ -1186,7 +1192,7 @@ export const Viewport3D: React.FC<Viewport3DProps> = ({
       } else {
         if ((d.stroke.three.at(-1)?.distanceTo(hit.point) ?? Infinity)<BRUSH_SPACING_MM) return;
         d.stroke.three.push(hit.point); d.stroke.cad.push(toCad(hit.point,offset())); d.stroke.nrm.push(cadDir(hit.normal));
-        draftStrokesRef.current=[...d.previous,d.stroke];
+        draftStrokesRef.current=[...d.previous, ...(d.committed ?? []), d.stroke];
       }
       live.current.refreshDraft();
     };
@@ -1346,9 +1352,13 @@ export const Viewport3D: React.FC<Viewport3DProps> = ({
       cancelAnimationFrame(raf);raf=0;pending=null;
       if (e) motion(d,e);
       if (d.brush) {
-        const changed=d.brush==='erase' ? draftStrokesRef.current!==d.previous : (d.stroke?.cad.length??0)>1;
-        if (e && changed) history.current.push(draftStrokesRef.current,false);
-        else {
+        const committed = d.committed ?? [];
+        const hasStroke = (d.stroke?.cad.length ?? 0) > 1;
+        const changed=d.brush==='erase' ? draftStrokesRef.current!==d.previous : committed.length > 0 || hasStroke;
+        if (e && changed) {
+          if (d.brush !== 'erase') draftStrokesRef.current = [...d.previous, ...committed, ...(hasStroke && d.stroke ? [d.stroke] : [])];
+          history.current.push(draftStrokesRef.current,false);
+        } else {
           draftStrokesRef.current=d.previous;
           if (e && live.current.tool==='seam') click(e,d);
         }
@@ -1495,6 +1505,7 @@ export const Viewport3D: React.FC<Viewport3DProps> = ({
   const icon='studio-btn grid place-items-center w-8 h-8 rounded-lg disabled:opacity-40';
   const chip='studio-btn inline-flex items-center gap-1 rounded-lg px-2 py-1.5 disabled:opacity-50';
   const chosen={background:'var(--studio-accent)',color:'var(--studio-on-accent)'};
+  const minPoints=minDraftPoints(strokeIntent(cutSpecs,tool==='seam',tool==='seam' ? closed : brushShape==='auto' ? null : brushShape==='patch'));
   const shownPart=activeParts.find(p=>p.part_index===selectedPartId);
   const hasFocus=showSplit && shownPart && !hiddenPartIds.includes(shownPart.part_index) && (isolatedPart==null||isolatedPart===shownPart.part_index);
   const ownerLabel=(id:number)=>partName(activeParts.find(p=>p.part_index===id)?.name ?? `#${id}`,lang);
@@ -1548,11 +1559,11 @@ export const Viewport3D: React.FC<Viewport3DProps> = ({
             {(['auto','patch','ring'] as BrushShape[]).map(shape=><button key={shape} className={chip} style={shape===brushShape?chosen:{}} onClick={()=>setBrushShape(shape)}>{shape==='auto'?(vi?'Tự động':'Auto'):shape==='patch'?(vi?'Mảng':'Patch'):(vi?'Vòng':'Ring')}</button>)}
           </> : rejectedDraft ? <span className="px-2" role="status" style={{color:theme==='dark'?'#ff9191':'#a41220'}}>
             {vi?'Đường chưa hợp lệ · Hoàn tác để sửa':'Invalid guide · Undo to edit'}
-          </span> : <span className="px-2">{closed ? (vi?'Đã khép kín':'Closed') : draftInfo.pts<4 ? (vi?'Kéo nét hoặc bấm đặt điểm':'Drag or click to place points') : (vi?'Tự khép vòng khi thêm':'Auto-close on add')}</span>}
+          </span> : <span className="px-2">{closed ? (vi?'Đã khép kín':'Closed') : draftInfo.pts<minPoints ? (vi?'Kéo nét hoặc bấm đặt điểm':'Drag or click to place points') : draftInfo.strokes>1 ? (vi?'Tự căn chỉnh các nét khi thêm':'Auto-align strokes on add') : (vi?'Tự khép vòng khi thêm':'Auto-close on add')}</span>}
           <span className="px-1 tabular-nums">{draftInfo.pts} {t.brushPoints}</span>
           <button className={icon} disabled={busy || !draftInfo.undo} onClick={undoDraft} title={t.brushUndo}><RotateCcw size={15}/></button>
           <button className={icon} disabled={busy || !draftInfo.strokes} onClick={clearDraft} title={t.brushClear}><X size={15}/></button>
-          <button className={chip} style={chosen} disabled={busy || draftInfo.pts<4} onClick={()=>void confirmDraft()}><Check size={15}/>{busy ? (vi?'Đang xử lý…':'Processing…') : (vi?'Thêm đường cắt':'Add cut')}</button>
+          <button className={chip} style={chosen} disabled={busy || draftInfo.pts<minPoints} onClick={()=>void confirmDraft()}><Check size={15}/>{busy ? (vi?'Đang xử lý…':'Processing…') : (vi?'Thêm đường cắt':'Add cut')}</button>
         </div>}
         {visibleCuts.some(c=>c.stroke_kind==='seam') && !drawing && <div className={`absolute left-1/2 -translate-x-1/2 max-w-[44%] pointer-events-none text-center px-2 py-1.5 ${card}`} style={{...tone,bottom:'clamp(16px, 850px - 100cqw, 66px)'}}>
           {rejected.length ? <span role="status" style={{color:theme==='dark'?'#ff9191':'#a41220'}}>

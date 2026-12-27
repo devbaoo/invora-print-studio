@@ -43,12 +43,18 @@ test('surface draft requires deliberate close and 4–128 finite, non-repeated a
   assert.equal(edit.canSubmitSeam(Array.from({length:129},(_,i)=>[i,0,0]),true),false);
 });
 
-test('disconnected drag fragments must not count the invisible gap as drawn coverage',()=>{
-  const left = {cad:[[-11,-12,0],[-9,-12,0]] as [number,number,number][]};
-  const right = {cad:[[9,-12,0],[11,-12,0]] as [number,number,number][]};
-  assert.equal(edit.draftGap([left,right]),1);
-  assert.equal(edit.draftGap([left,{cad:[[-8,-12,0],[-5,-12,0]]}]),null);
-  assert.equal(edit.draftGap([{cad:[...left.cad,...right.cad]}]),null,'explicit knot placement is one path');
+test('every gesture is submitted as its own stroke and a gap between strokes never blocks the draft',()=>{
+  type P = [number,number,number];
+  const front = {cad:[[-11,-12,0],[-9,-12,0],[-7,-12,0]] as P[], nrm:[[0,-1,0],[0,-1,0],[0,-1,0]] as P[]};
+  const back = {cad:[[11,12,0],[9,12,0]] as P[], nrm:[[0,1,0],[0,1,0]] as P[]};
+  const click = {cad:[[0,12,0]] as P[], nrm:[[0,1,0]] as P[]};
+  const draft = edit.draftPayload([front,{cad:[],nrm:[]},back,click]);
+  assert.deepEqual(draft.strokes,[front.cad,back.cad,click.cad],'no stroke is merged with, or bridged to, another');
+  assert.deepEqual(draft.points,[...front.cad,...back.cad,...click.cad]);
+  assert.deepEqual(draft.normals,[...front.nrm,...back.nrm,...click.nrm]);
+  assert.notEqual(draft.strokes[0],front.cad,'the payload never aliases the live draft');
+  assert.deepEqual(edit.draftPayload([]).strokes,[]);
+  assert.equal('draftGap' in edit,false,'distant strokes are aligned by the engine, not rejected by the viewport');
 });
 
 test('flag a large surface jump within a rejected draft, not a normal segment',()=>{

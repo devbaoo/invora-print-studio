@@ -70,13 +70,32 @@ test('live displacement and reset are keyed to the selected seam, not the global
 
 test('drawing instructions and failed cuts give a localized next step', async () => {
   const { SplitError } = await vite.ssrLoadModule('/src/lib/api.ts');
-  assert.match(text(render({tool:'seam'})), /Kéo một nét ngang mặt trước/);
+  assert.match(text(render({tool:'seam'})), /Kéo một hoặc nhiều nét.*tự căn chỉnh và khép vòng/);
+  assert.match(text(render({tool:'seam',lang:'en'})), /Drag one or more strokes.*align and close the loop automatically/);
   assert.match(SplitError.from('No cut succeeded: No room for a joint','vi').message,/Chưa tách được phần nào/);
   assert.match(SplitError.from('seam::loop:A detail crosses the seam','vi').message,/chi tiết/);
   assert.match(SplitError.from('seam::loop:No single separating loop','en').message,/longer stroke/);
   assert.match(SplitError.from('seam::loop:Stroke is ambiguous; trace a single branch','vi').message,/nhiều vòng/);
   assert.match(SplitError.from('seam::loop:Open seam; repair the source mesh','vi').message,/lưới/);
   assert.match(SplitError.from('seam::loop:Select one connected body','en').message,/separate object/);
+});
+
+test('separate strokes reach the native completion command unmerged; single strokes stay compatible', async () => {
+  const { strokeToCut } = await vite.ssrLoadModule('/src/lib/api.ts');
+  const calls = [];
+  globalThis.window = { __TAURI_INTERNALS__: { invoke: async (cmd, args) => { calls.push([cmd, args]); return seam; } } };
+  const front = [[-8,-12,1],[0,-12,1],[8,-12,1]], back = [[8,12,1],[0,12,1],[-8,12,1]];
+  try {
+    await strokeToCut([...front, ...back], [], [0,1,0], false, 'complete', 'vi', [front, back]);
+    await strokeToCut(front, [], [0,1,0], false, 'complete', 'en');
+  } finally {
+    delete globalThis.window;
+  }
+  assert.deepEqual(calls.map(([cmd]) => cmd), ['stroke_to_cut_cmd', 'stroke_to_cut_cmd']);
+  assert.deepEqual(calls[0][1].strokes, [front, back]);
+  assert.deepEqual(calls[0][1].points, [...front, ...back]);
+  assert.equal(calls[0][1].intent, 'complete');
+  assert.equal(calls[1][1].strokes, undefined);
 });
 
 test('a mixed or unfinished plan cannot run a preview', () => {

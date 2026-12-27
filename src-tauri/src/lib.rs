@@ -1065,6 +1065,7 @@ async fn stroke_to_cut_cmd(
     normals: Vec<[f32; 3]>,
     view_dir: [f32; 3],
     closed_contour: Option<bool>,
+    strokes: Option<Vec<Vec<[f32; 3]>>>,
     state: State<'_, Mutex<AppState>>,
 ) -> Result<CutSpecDto, String> {
     let parts = {
@@ -1075,18 +1076,28 @@ async fn stroke_to_cut_cmd(
     let cut = tauri::async_runtime::spawn_blocking(move || {
         let pts: Vec<Vec3> = points.into_iter().map(Vec3::from).collect();
         let nrm: Vec<Vec3> = normals.into_iter().map(Vec3::from).collect();
-        drawn_cut(&parts, &pts, &nrm, Vec3::from(view_dir), closed_contour, &intent)
+        let strokes: Vec<Vec<Vec3>> = strokes
+            .unwrap_or_default()
+            .into_iter()
+            .map(|s| s.into_iter().map(Vec3::from).collect())
+            .collect();
+        drawn_cut(&parts, &pts, &nrm, Vec3::from(view_dir), closed_contour, &intent, &strokes)
     }).await.map_err(|e| format!("Stroke task error: {e}"))??;
     state.lock().map_err(|_| "State lock poisoned")?.geometry.check_model(model_id)?;
     Ok(cut)
 }
 
+/// `strokes` are the separate gestures behind `pts`. Only completion uses them; the
+/// exact loop and the legacy plane / patch / ring classifier still read `pts`.
 fn drawn_cut(
     parts: &[PartMesh], pts: &[Vec3], normals: &[Vec3], view: Vec3,
-    closed_contour: Option<bool>, intent: &str,
+    closed_contour: Option<bool>, intent: &str, strokes: &[Vec<Vec3>],
 ) -> Result<CutSpecDto, String> {
     let complete = || {
-        invora_print_studio::surface_seam_from_stroke(parts, pts, view)
+        // No separate gestures reported: the whole draft is one stroke.
+        let single = [pts.to_vec()];
+        let strokes = if strokes.iter().all(Vec::is_empty) { &single[..] } else { strokes };
+        invora_print_studio::surface_seam_from_strokes(parts, strokes, view)
             .map(|s| CutSpecDto::from(&s))
             .map_err(|e| if e.starts_with("No safe seat") {
                 format!("seam::joint:{e}")
@@ -1103,6 +1114,9 @@ fn drawn_cut(
         "exact" => return Err("seam::loop:Open seam".into()),
         "auto" | "legacy" => (),
         _ => return Err("Unknown drawing tool".into()),
+    }
+    if intent == "auto" && strokes.iter().filter(|s| !s.is_empty()).count() > 1 {
+        return complete();
     }
     let (spec, detected_closed) = cut_from_stroke_classified_parts(parts, pts, normals, view)?;
     let is_closed = closed_contour.unwrap_or(detected_closed);

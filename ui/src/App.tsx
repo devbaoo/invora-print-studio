@@ -568,12 +568,13 @@ export function App() {
       viewDir: [number, number, number],
       closedContour: boolean | null = null,
       kind?: 'seam',
+      strokes?: [number, number, number][][],
     ): Promise<boolean> => {
       const intent = strokeIntent(cutsRef.current, kind === 'seam' || tool === 'seam', closedContour);
       if (splitting) return false;
       const current = session.start();
       try {
-        const spec = await strokeToCut(points, normals, viewDir, closedContour, intent, lang);
+        const spec = await strokeToCut(points, normals, viewDir, closedContour, intent, lang, strokes);
         const surface = spec.stroke_kind === 'seam';
         if (!current()) return false;
         const id = cutSeq.current++;

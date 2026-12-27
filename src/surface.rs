@@ -25,12 +25,23 @@ fn surface_input(parts: &[PartMesh]) -> std::borrow::Cow<'_, [PartMesh]> {
     }])
 }
 
+/// Complete one or more hand-drawn strokes into a closed surface seam. Each
+/// stroke is measured along its own length; gaps between strokes are never
+/// drawn, reversed or rotated strokes align, and the seam stays editable.
+pub fn surface_seam_from_strokes(
+    parts: &[PartMesh],
+    strokes: &[Vec<Vec3>],
+    view_dir: Vec3,
+) -> Result<SurfaceSeam, String> {
+    smart_draw::surface_seam_from_strokes(&surface_input(parts), strokes, view_dir)
+}
+
 pub fn surface_seam_from_stroke(
     parts: &[PartMesh],
     points: &[Vec3],
     view_dir: Vec3,
 ) -> Result<SurfaceSeam, String> {
-    smart_draw::surface_seam_from_stroke(&surface_input(parts), points, view_dir)
+    surface_seam_from_strokes(parts, &[points.to_vec()], view_dir)
 }
 
 #[derive(Clone, Debug)]

@@ -1,7 +1,8 @@
 use glam::Vec3;
 use invora_print_studio::{
     arrange_surface_parts, load_parts, split_multi_ex, suggest_surface_seams,
-    surface_seam_from_points, surface_seam_from_stroke, write_3mf, Mesh, MultiCutItem, PartMesh,
+    surface_seam_from_points, surface_seam_from_stroke, surface_seam_from_strokes, write_3mf, Mesh,
+    MultiCutItem, PartMesh, SurfaceSeam,
 };
 use std::path::PathBuf;
 
@@ -520,20 +521,25 @@ fn smart_draw_front_belt_alone_and_with_five_auto_seams() {
         "Smart belt: {:?}, {:?}",
         waist.spec.origin, waist.spec.normal
     );
+    assert_waist_joins_five_auto_seams(&source, waist);
+}
+
+// The finished belt must sit on the waist, split alone, and leave all six joints intact.
+fn assert_waist_joins_five_auto_seams(source: &[PartMesh], waist: SurfaceSeam) {
     assert!(waist
         .points
         .iter()
         .all(|v| (v.y - 128.).abs() < 25. && (v.z - 133.5).abs() < 2.));
-    let single = split_multi_ex(&source, &[MultiCutItem::Seam(waist.clone())], false, BED).unwrap();
+    let single = split_multi_ex(source, &[MultiCutItem::Seam(waist.clone())], false, BED).unwrap();
     assert_eq!((single.parts.len(), single.joint_pairs.len()), (2, 1));
     assert!(single.all_watertight);
-    let mut seams: Vec<_> = suggest_surface_seams(&source)
+    let mut seams: Vec<_> = suggest_surface_seams(source)
         .into_iter()
         .map(MultiCutItem::Seam)
         .collect();
     assert_eq!(seams.len(), 5);
     seams.push(MultiCutItem::Seam(waist));
-    let out = split_multi_ex(&source, &seams, false, BED).unwrap();
+    let out = split_multi_ex(source, &seams, false, BED).unwrap();
     assert_eq!(
         (out.parts.len(), out.joint_pairs.len(), out.reports.len()),
         (7, 6, 6)
@@ -558,4 +564,243 @@ fn smart_draw_front_belt_alone_and_with_five_auto_seams() {
                 .any(|v| sign * (v.y - 128.) > 40. && z.contains(&v.z)));
         }
     }
+}
+
+// A hand-drawn line of `n` points that wobbles in height the way a real pen does.
+fn pen(a: Vec3, b: Vec3, n: usize, wobble: f32) -> Vec<Vec3> {
+    (0..n)
+        .map(|i| {
+            let t = i as f32 / (n - 1) as f32;
+            a.lerp(b, t) + Vec3::Z * wobble * (13. * t + a.x).sin()
+        })
+        .collect()
+}
+
+// One flat, closed ring of the 24 mm post at height `z`, all the way round it.
+fn closes_around_the_post(s: &SurfaceSeam, z: f32) {
+    assert!((4..=128).contains(&s.points.len()));
+    assert!(s.spec.normal.dot(Vec3::Z) > 0.99, "{:?}", s.spec.normal);
+    assert!(s.points.iter().all(|p| (p.z - z).abs() < 0.6), "{:?}", s.points);
+    assert!(s.points.iter().any(|p| p.y < -11.9));
+    assert!(s.points.iter().any(|p| p.y > 11.9));
+    assert!(s.points.iter().any(|p| p.x < -11.9));
+    assert!(s.points.iter().any(|p| p.x > 11.9));
+}
+
+#[test]
+fn smart_draw_two_separate_strokes_front_and_back_align_into_one_closed_seam() {
+    let source = prism();
+    // The front stroke runs left to right. After turning the post, the back stroke
+    // is drawn the other way round, slightly higher, with 26 mm of skin untouched
+    // on either side between the two.
+    let front = pen(Vec3::new(-10., -12., 2.), Vec3::new(10., -12., 1.8), 16, 0.25);
+    let back = pen(Vec3::new(-10., 12., 2.2), Vec3::new(10., 12., 2.), 16, 0.3);
+    let seam =
+        surface_seam_from_strokes(&source, &[front.clone(), back.clone()], Vec3::Y).unwrap();
+    closes_around_the_post(&seam, 2.);
+    // Stroke order, drawing direction and the camera at confirm time do not change the cut.
+    let mut reversed = back.clone();
+    reversed.reverse();
+    for strokes in [vec![back.clone(), front.clone()], vec![front.clone(), reversed]] {
+        let other = surface_seam_from_strokes(&source, &strokes, -Vec3::Y).unwrap();
+        assert!(other.spec.normal.dot(seam.spec.normal) > 0.999);
+        assert!(other.spec.origin.distance(seam.spec.origin) < 0.1);
+    }
+    let out = split_multi_ex(&source, &[MultiCutItem::Seam(seam)], false, BED).unwrap();
+    assert_eq!((out.parts.len(), out.joint_pairs.len()), (2, 1));
+    assert!(out.all_watertight);
+    // One polyline would have to draw a chord through the post to bridge the gap.
+    assert!(surface_seam_from_stroke(&source, &[front, back].concat(), Vec3::Y).is_err());
+}
+
+#[test]
+fn smart_draw_tiny_specks_far_apart_do_not_add_up_to_a_ring() {
+    let source = prism();
+    let speck = |x: f32| pen(Vec3::new(x, -12., 0.), Vec3::new(x + 2., -12., 0.), 3, 0.);
+    // Two 2 mm touches 18 mm apart: 4 % of the rim was drawn. The gap is not coverage.
+    let err = surface_seam_from_strokes(&source, &[speck(-11.), speck(9.)], Vec3::Y).unwrap_err();
+    assert!(err.contains("loop"), "{err}");
+    // Isolated clicks have no length of their own.
+    let clicks = [-8., 0., 8.].map(|x| vec![Vec3::new(x, -12., 0.)]);
+    assert!(surface_seam_from_strokes(&source, &clicks, Vec3::Y).is_err());
+    // The same two places really painted are enough: only what was drawn counts.
+    let long = |a: f32, b: f32| pen(Vec3::new(a, -12., 0.), Vec3::new(b, -12., 0.), 12, 0.1);
+    let s = surface_seam_from_strokes(&source, &[long(-11., -1.), long(1., 11.)], Vec3::Y).unwrap();
+    assert!(s.points.iter().all(|p| p.z.abs() < 0.5));
+}
+
+#[test]
+fn smart_draw_wobbly_strokes_with_a_stray_tail_still_align_cleanly() {
+    let source = prism();
+    let front = pen(Vec3::new(-10., -12., 2.), Vec3::new(10., -12., 2.), 20, 0.45);
+    let mut back = pen(Vec3::new(10., 12., 2.), Vec3::new(-10., 12., 2.), 20, 0.4);
+    // The hand slips off the corner and climbs the side of the post.
+    back.extend([
+        Vec3::new(-12., 11., 2.8),
+        Vec3::new(-12., 9., 4.),
+        Vec3::new(-12., 7., 6.5),
+        Vec3::new(-12., 5., 9.5),
+    ]);
+    let s = surface_seam_from_strokes(&source, &[front.clone(), back.clone()], Vec3::Y).unwrap();
+    closes_around_the_post(&s, 2.);
+    // A stray click high on the side, far from the strokes, is ignored too.
+    let stray = vec![Vec3::new(12., 0., 12.)];
+    let s = surface_seam_from_strokes(&source, &[front.clone(), back, stray], Vec3::Y).unwrap();
+    closes_around_the_post(&s, 2.);
+    // A lone stroke is the one-element case of the same completion.
+    let one = surface_seam_from_stroke(&source, &front, Vec3::Y).unwrap();
+    assert_eq!(one.points, surface_seam_from_strokes(&source, &[front], Vec3::Y).unwrap().points);
+}
+
+#[test]
+fn smart_draw_a_drag_plus_a_click_on_the_far_side_completes_the_ring() {
+    let source = prism();
+    let drag = pen(Vec3::new(-10., -12., 2.), Vec3::new(10., -12., 2.), 20, 0.2);
+    let click = vec![Vec3::new(0., 12., 2.3)];
+    let s = surface_seam_from_strokes(&source, &[drag.clone(), click.clone()], Vec3::Y).unwrap();
+    closes_around_the_post(&s, 2.);
+    // The click may come first, and the camera at confirm time does not matter.
+    let first = surface_seam_from_strokes(&source, &[click, drag], -Vec3::Y).unwrap();
+    assert!(first.spec.normal.dot(s.spec.normal) > 0.999);
+    assert!(first.spec.origin.distance(s.spec.origin) < 0.1);
+}
+
+const BOX: [[u32; 3]; 12] = [
+    [0, 2, 3],
+    [0, 3, 1],
+    [4, 5, 7],
+    [4, 7, 6],
+    [0, 1, 5],
+    [0, 5, 4],
+    [2, 6, 7],
+    [2, 7, 3],
+    [0, 4, 6],
+    [0, 6, 2],
+    [1, 3, 7],
+    [1, 7, 5],
+];
+
+// An 80 mm square post, optionally with a loose-standing accessory stuck to its back.
+fn wide_post(detail_half_height: Option<f32>) -> Vec<PartMesh> {
+    let mut source = prism();
+    let m = &mut source[0].mesh;
+    for v in &mut m.v {
+        v.x *= 40. / 12.;
+        v.y *= 40. / 12.;
+    }
+    if let Some(h) = detail_half_height {
+        let first = m.v.len() as u32;
+        for i in 0..8 {
+            let pick = |bit: u32, lo: f32, hi: f32| if i & bit == 0 { lo } else { hi };
+            m.v.push(Vec3::new(pick(1, -6., 6.), pick(2, 39., 43.), pick(4, -h, h)));
+        }
+        m.t.extend(BOX.map(|t| t.map(|i| i + first)));
+    }
+    source
+}
+
+// The 24 mm post with its skin cut into 0.1 mm bands: no two slices 0.25 mm apart share an
+// edge. With a detail 0.3 mm tall stuck on the back at height `detail_z`.
+fn banded_post(detail_z: Option<f32>) -> Vec<PartMesh> {
+    let mut m = Mesh::default();
+    let rows = 161;
+    for k in 0..rows {
+        for (x, y) in [(-12., -12.), (12., -12.), (12., 12.), (-12., 12.)] {
+            m.v.push(Vec3::new(x, y, -8. + 0.1 * k as f32));
+        }
+    }
+    let top = 4 * (rows - 1);
+    m.t.extend([[0, 2, 1], [0, 3, 2], [top, top + 1, top + 2], [top, top + 2, top + 3]]);
+    for k in 0..rows - 1 {
+        for a in 0..4 {
+            let (b, lo, hi) = ((a + 1) % 4, 4 * k, 4 * k + 4);
+            m.t.extend([[lo + a, lo + b, hi + b], [lo + a, hi + b, hi + a]]);
+        }
+    }
+    if let Some(z) = detail_z {
+        let first = m.v.len() as u32;
+        for i in 0..8 {
+            let pick = |bit: u32, lo: f32, hi: f32| if i & bit == 0 { lo } else { hi };
+            m.v.push(Vec3::new(pick(1, -3., 3.), pick(2, 11.5, 14.), pick(4, z - 0.15, z + 0.15)));
+        }
+        m.t.extend(BOX.map(|t| t.map(|i| i + first)));
+    }
+    vec![PartMesh { name: "banded".into(), mesh: m }]
+}
+
+#[test]
+fn smart_draw_retries_the_neighbouring_slice_on_a_finely_banded_skin() {
+    let stroke = pen(Vec3::new(-10., -12., 2.), Vec3::new(10., -12., 2.), 20, 0.);
+    let clear =
+        surface_seam_from_strokes(&banded_post(None), std::slice::from_ref(&stroke), Vec3::Y)
+            .unwrap();
+    assert!(clear.points.iter().all(|p| (p.z - 2.).abs() < 0.05));
+    // The detail straddles exactly the slice the stroke asked for. The slice a quarter
+    // millimetre away shares no mesh edge with it but is the same rim, so it is used.
+    let blocked = banded_post(Some(2.));
+    let s = surface_seam_from_strokes(&blocked, &[stroke], Vec3::Y).unwrap();
+    assert!(s.points.iter().all(|p| ((p.z - 2.).abs() - 0.25).abs() < 0.05), "{:?}", s.points[0]);
+    let out = split_multi_ex(&blocked, &[MultiCutItem::Seam(s)], false, BED).unwrap();
+    assert_eq!((out.parts.len(), out.joint_pairs.len()), (2, 1));
+    assert!(out.all_watertight);
+}
+
+#[test]
+fn smart_draw_steps_off_a_blocked_slice_instead_of_failing() {
+    let stroke = pen(Vec3::new(-30., -40., 0.), Vec3::new(30., -40., 0.), 30, 0.2);
+    let free =
+        surface_seam_from_strokes(&wide_post(None), std::slice::from_ref(&stroke), Vec3::Y)
+            .unwrap();
+    assert!(free.points.iter().all(|p| p.z.abs() < 0.5));
+    // A 3.2 mm tall detail straddles every nearby slice, so the cut moves just clear of it.
+    let blocked = wide_post(Some(1.6));
+    let s = surface_seam_from_strokes(&blocked, &[stroke], Vec3::Y).unwrap();
+    assert!(s.points.iter().all(|p| (p.z.abs() - 2.).abs() < 0.3), "{:?}", s.points);
+    assert!(s.spec.normal.dot(Vec3::Z) > 0.999);
+    let out = split_multi_ex(&blocked, &[MultiCutItem::Seam(s)], false, BED).unwrap();
+    assert_eq!((out.parts.len(), out.joint_pairs.len()), (2, 1));
+    assert!(out.all_watertight);
+}
+
+#[test]
+fn smart_draw_gently_tilts_the_cut_when_only_the_far_side_is_blocked() {
+    let stroke = pen(Vec3::new(-30., -40., 0.), Vec3::new(30., -40., 0.), 30, 0.2);
+    // The detail is 8 mm tall: no slice within 3.5 mm of the stroke can pass it.
+    let source = wide_post(Some(4.));
+    let s = surface_seam_from_strokes(&source, &[stroke], Vec3::Y).unwrap();
+    let tilt = s.spec.normal.dot(Vec3::Z).acos().to_degrees();
+    assert!((5.5..12.5).contains(&tilt), "{tilt}");
+    // It still runs exactly where it was drawn; only the unseen back rises over the detail.
+    assert!(s.points.iter().filter(|p| p.y < -39.).all(|p| p.z.abs() < 0.6));
+    assert!(s.points.iter().filter(|p| p.y > 39.).all(|p| p.z.abs() > 4.5));
+    let out = split_multi_ex(&source, &[MultiCutItem::Seam(s)], false, BED).unwrap();
+    assert_eq!((out.parts.len(), out.joint_pairs.len()), (2, 1));
+    assert!(out.all_watertight);
+}
+
+#[test]
+#[ignore = "local 3MF: set INVORA_VEGETA_3MF"]
+fn smart_draw_two_separate_waist_strokes_with_five_auto_seams() {
+    let path = std::env::var_os("INVORA_VEGETA_3MF").expect("set INVORA_VEGETA_3MF");
+    let source = load_parts(std::path::Path::new(&path)).unwrap();
+    let belt = belt_samples();
+    // Hand noise: the pen drifts in height and a little along the skin.
+    let noisy = |i: usize, p: Vec3| {
+        p + Vec3::Z * 0.45 * (i as f32 * 2.6).sin() + Vec3::Y * 0.25 * (i as f32 * 1.9).cos()
+    };
+    // A front stroke, then (after turning the figure) a back stroke drawn the other
+    // way round. About 29 mm of untouched waist lies between them on both sides.
+    let front: Vec<_> = belt[6..=9].iter().enumerate().map(|(i, &p)| noisy(i, p)).collect();
+    let back: Vec<_> = [2, 1, 0, 15, 14, 13]
+        .iter()
+        .enumerate()
+        .map(|(i, &k)| noisy(i + 3, belt[k]))
+        .collect();
+    let mut waist = surface_seam_from_strokes(&source, &[front, back], -Vec3::X).unwrap();
+    waist.spec.id = 55;
+    eprintln!("Two-stroke belt: {:?}, {:?}", waist.spec.origin, waist.spec.normal);
+    // It closes all the way round the waist, not only between the two strokes.
+    assert!(waist.points.iter().any(|v| v.x > 152.) && waist.points.iter().any(|v| v.x < 128.));
+    assert!(waist.points.iter().any(|v| v.y < 110.) && waist.points.iter().any(|v| v.y > 145.));
+    assert_waist_joins_five_auto_seams(&source, waist);
 }
