@@ -155,7 +155,7 @@ pub fn surface_seam_from_stroke(
         let offset = i as f32 * 0.25;
         let d = distances(m, |p| (p - center).dot(normal) - offset);
         let mut matches = vec![];
-        for r in rings(m, &d).unwrap_or_default() {
+        for r in rings(m, &d)? {
             let q = r.iter().map(|&e| crossing(m, &d, e)).collect();
             if let Some(found) = candidate(&samples, q) {
                 matches.push((found, r));
@@ -184,15 +184,23 @@ pub fn surface_seam_from_stroke(
         .into_iter()
         .flat_map(|(_, r)| r.iter().copied())
         .collect();
+    let mut failure = "No single separating loop; draw farther around the same branch".to_owned();
     for (choice, _) in choices
         .into_iter()
         .filter(|(_, r)| r.iter().any(|e| anchor.contains(e)))
         .take(4)
     {
         let cut = seam("Manual seam", choice.knots, normal);
-        if resolve(m, &cut).is_ok() {
-            return Ok(cut);
+        // A closed loop can still fold the seat on a very fine mesh. Try the
+        // next nearby rim here, never move a seam after the user sees it.
+        match resolve(m, &cut) {
+            Ok((a, b, rim)) => match crate::seam_seat::close_seam(m, a, b, &rim, &cut.spec) {
+                Ok(_) => return Ok(cut),
+                Err(reason) => failure = format!("No safe seat: {reason}"),
+            },
+            Err(reason) if !failure.starts_with("No safe seat") => failure = reason,
+            Err(_) => (),
         }
     }
-    Err("No single separating loop; draw farther around the same branch".into())
+    Err(failure)
 }

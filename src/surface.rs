@@ -3,6 +3,36 @@
 use super::*;
 use glam::Vec2;
 
+#[path = "smart_draw.rs"]
+mod smart_draw;
+
+/// Preserve world coordinates and all source surfaces. `resolve` verifies that
+/// extra shells actually touch the cut body before assigning them to a side.
+fn surface_input(parts: &[PartMesh]) -> std::borrow::Cow<'_, [PartMesh]> {
+    if parts.len() < 2 {
+        return std::borrow::Cow::Borrowed(parts);
+    }
+    let mut mesh = Mesh::default();
+    for part in parts {
+        let offset = mesh.v.len() as u32;
+        mesh.v.extend_from_slice(&part.mesh.v);
+        mesh.t
+            .extend(part.mesh.t.iter().map(|t| t.map(|i| i + offset)));
+    }
+    std::borrow::Cow::Owned(vec![PartMesh {
+        name: parts[0].name.clone(),
+        mesh,
+    }])
+}
+
+pub fn surface_seam_from_stroke(
+    parts: &[PartMesh],
+    points: &[Vec3],
+    view_dir: Vec3,
+) -> Result<SurfaceSeam, String> {
+    smart_draw::surface_seam_from_stroke(&surface_input(parts), points, view_dir)
+}
+
 #[derive(Clone, Debug)]
 pub struct SurfaceSeam {
     pub spec: CutSpec,
@@ -42,7 +72,8 @@ pub fn surface_seam_from_points(
     parts: &[PartMesh],
     points: &[Vec3],
 ) -> Result<SurfaceSeam, String> {
-    let [source] = parts else {
+    let grouped = surface_input(parts);
+    let [source] = grouped.as_ref() else {
         return Err("Select one connected body".into());
     };
     check_points(points)?;
@@ -56,7 +87,11 @@ pub fn surface_seam_from_points(
         n = -n;
     }
     let s = seam("Manual seam", points.to_vec(), n);
-    Field::fit(&s)?;
+    if parts.len() > 1 {
+        resolve(&source.mesh, &s)?;
+    } else {
+        Field::fit(&s)?;
+    }
     Ok(s)
 }
 
@@ -367,6 +402,7 @@ fn resolve(m: &Mesh, s: &SurfaceSeam) -> Result<(Mesh, Mesh, Vec<u32>), String> 
         v: left.v.clone(),
         t: vec![],
     };
+    let mut details: HashMap<u32, Vec<[u32; 3]>> = HashMap::new();
     for &t in &m.t {
         let side = t.map(|k| up[k as usize]);
         if side[0] == side[1] && side[1] == side[2] {
@@ -375,7 +411,7 @@ fn resolve(m: &Mesh, s: &SurfaceSeam) -> Result<(Mesh, Mesh, Vec<u32>), String> 
             } else if side[0] == b {
                 right.t.push(t)
             } else {
-                return Err("Select one connected solid".into());
+                details.entry(side[0]).or_default().push(t);
             }
             continue;
         }
@@ -396,6 +432,9 @@ fn resolve(m: &Mesh, s: &SurfaceSeam) -> Result<(Mesh, Mesh, Vec<u32>), String> 
         };
         one.t.push([i, x, y]);
         two.t.extend([[x, j, l], [x, l, y]]);
+    }
+    if !details.is_empty() {
+        crate::seam_sweep::attach_details(&mut left, &mut right, details.into_values(), &d)?;
     }
     let rim = (nv..left.v.len() as u32).collect();
     Ok((left, right, rim))
@@ -770,7 +809,8 @@ pub(crate) fn split_seams(
     arrange: bool,
     build: [f32; 3],
 ) -> Result<MultiSplitResult, String> {
-    let [source] = parts else {
+    let grouped = surface_input(parts);
+    let [source] = grouped.as_ref() else {
         return Err("Select one connected solid for surface seams".into());
     };
     if !source.mesh.is_watertight() || source.mesh.volume_mm3() <= 0. {

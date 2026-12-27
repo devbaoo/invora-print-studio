@@ -137,6 +137,19 @@ impl Bounds {
         Self { lo, hi, children }
     }
 
+    fn touches(&self, faces: &[Triangle], fixed: Triangle, (lo, hi): (DVec3, DVec3)) -> bool {
+        if (lo - self.hi).max(self.lo - hi).max_element() > CONTACT_MM {
+            return false;
+        }
+        if let Some(kids) = &self.children {
+            let (a, b) = faces.split_at(faces.len() / 2);
+            return kids[0].touches(a, fixed, (lo, hi)) || kids[1].touches(b, fixed, (lo, hi));
+        }
+        faces
+            .iter()
+            .any(|&t| crate::seam_seat::triangle_distance2(t, fixed) <= CONTACT_MM * CONTACT_MM)
+    }
+
     fn blocks(&self, faces: &[Triangle], fixed: Triangle, (lo, hi): (DVec3, DVec3)) -> bool {
         if self.lo.x >= hi.x
             || self.lo.y >= hi.y
@@ -152,6 +165,59 @@ impl Bounds {
         }
         faces.iter().any(|&moving| intersects(fixed, moving))
     }
+}
+
+/// Keep an accessory with its host only when it lies fully on one side and
+/// physically contacts that side's original skin, not just its bounding box.
+pub(crate) fn attach_details(
+    left: &mut Mesh,
+    right: &mut Mesh,
+    details: impl Iterator<Item = Vec<[u32; 3]>>,
+    signed: &[f32],
+) -> Result<(), String> {
+    let mut sides = [Vec::new(), Vec::new()];
+    for shell in details {
+        let positive = signed[shell[0][0] as usize] > 0.;
+        if shell
+            .iter()
+            .flatten()
+            .any(|&i| (signed[i as usize] > 0.) != positive)
+        {
+            return Err("A detail crosses the seam".into());
+        }
+        sides[positive as usize].push(shell);
+    }
+    for (host, mut shells) in [left, right].into_iter().zip(sides) {
+        if shells.is_empty() {
+            continue;
+        }
+        // Keep the output independent of hash-map iteration order.
+        shells.sort_unstable_by_key(|t| t[0]);
+        let mut start = 0;
+        while !shells.is_empty() {
+            // On subsequent passes only newly attached faces can add contacts.
+            let mut faces: Vec<_> = host.t[start..]
+                .iter()
+                .map(|t| t.map(|i| host.v[i as usize].as_dvec3()))
+                .collect();
+            if faces.is_empty() {
+                return Err("Select one connected solid".into());
+            }
+            start = host.t.len();
+            let tree = Bounds::build(&mut faces);
+            shells.retain_mut(|shell| {
+                let attached = shell.iter().any(|t| {
+                    let face = t.map(|i| host.v[i as usize].as_dvec3());
+                    tree.touches(&faces, face, bounds(face))
+                });
+                if attached {
+                    host.t.append(shell);
+                }
+                !attached
+            });
+        }
+    }
+    Ok(())
 }
 
 /// Separating-axis test against a triangle extruded along +Z. The extrusion

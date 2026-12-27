@@ -147,7 +147,15 @@ impl Plan {
         let q_floor = ring(self.gap - depth * tau, depth);
         let p_top = ring(0., 0.);
         let p_wall = ring(-dw * tau, dw);
-        let p_tip = (self.chamfer > 0.).then(|| ring(-dw * tau - self.chamfer, dw + self.chamfer));
+        let p_tip = (self.chamfer > 0.).then(|| {
+            if self.tapered {
+                return ring(-dw * tau - self.chamfer, dw + self.chamfer);
+            }
+            // An inward polygon offset can reverse the short edges at the two
+            // D corners. Re-sample the inset arc between its new chord ends.
+            d_outline(self.k - self.chamfer, FLAT * self.k - self.chamfer)
+                .into_iter().map(|p| self.at(p, self.z_seat - dw - self.chamfer)).collect()
+        });
         let seat_xy = key_outline(self.seat_radius, true);
         let seat: Vec<DVec3> = seat_xy.iter().map(|&p| self.at(p, self.z_seat)).collect();
         let (top_c, floor_c, tip_c) = (self.at(DVec2::ZERO, self.z_seat), self.at(DVec2::ZERO, self.z_seat - depth), self.at(DVec2::ZERO, self.z_seat - depth + self.axial));
@@ -282,9 +290,16 @@ fn key_outline(k: f64, tapered: bool) -> Vec<DVec2> {
     if tapered {
         (0..KEY_SEGMENTS).map(|i| at(TAU * i as f64 / KEY_SEGMENTS as f64)).collect()
     } else {
-        let a0 = FLAT.acos();
-        (0..=KEY_SEGMENTS).map(|i| at(a0 + (TAU - 2. * a0) * i as f64 / KEY_SEGMENTS as f64)).collect()
+        d_outline(k, FLAT * k)
     }
+}
+
+fn d_outline(radius: f64, flat_x: f64) -> Vec<DVec2> {
+    let start = (flat_x / radius).acos();
+    (0..=KEY_SEGMENTS).map(|i| {
+        let angle = start + (TAU - 2. * start) * i as f64 / KEY_SEGMENTS as f64;
+        DVec2::from_angle(angle) * radius
+    }).collect()
 }
 
 /// Mitred parallel offset of a CCW polygon (positive = outward); every edge moves exactly `d`.
@@ -572,7 +587,7 @@ impl JointGuard {
 
 /// Exact triangle distance. An edge can pierce a face with all vertices clear;
 /// otherwise a nearest pair contains a vertex or two interior edge points.
-fn triangle_distance2(a: Tri, b: Tri) -> f64 {
+pub(crate) fn triangle_distance2(a: Tri, b: Tri) -> f64 {
     let edges = |[x,y,z]:Tri| [(x,y-x),(y,z-y),(z,x-z)];
     let pierces = |(p,e):(DVec3,DVec3), [x,y,z]:Tri| {
         let (u,v,d) = (y-x,z-x,p-x);
@@ -738,6 +753,18 @@ mod tests {
             assert!((r.measured_axial_clear_mm-axial).abs() < 1e-4);
             assert!(r.cap_gap_mm < 1e-4 && r.clearance_void_mm3 > 0. && r.volume_error_pct < 0.001);
         }
+    }
+
+    #[test]
+    fn small_key_has_an_unfolded_chamfer_and_the_requested_clearance() {
+        let (mut orig, mut a, mut b, spec) = fixture(-16.);
+        for mesh in [&mut orig, &mut a, &mut b] {
+            for p in &mut mesh.v { p.x *= 0.7; p.y *= 0.7; }
+        }
+        let r = close_seam(&orig, a, b, &[0,1,2,3], &spec).unwrap();
+        assert!(r.part_a.is_watertight() && r.part_b.is_watertight());
+        assert!((r.report.measured_radial_clear_mm - spec.radial_clear).abs() < 1e-4);
+        assert!((r.report.measured_axial_clear_mm - spec.axial_clear).abs() < 1e-4);
     }
 
     #[test]
