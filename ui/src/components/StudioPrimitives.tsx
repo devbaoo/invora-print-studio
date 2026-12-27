@@ -2,24 +2,12 @@ import React from "react";
 import { CheckCircle2, AlertTriangle, Info, X } from "lucide-react";
 
 export const InvoraLogoMark: React.FC<{ className?: string }> = ({ className = "w-6 h-6" }) => (
-  <svg viewBox="0 0 32 32" fill="none" className={className} aria-hidden="true">
-    <rect width="32" height="32" rx="8" fill="#171614" />
-    <path d="M16 6.5L25 11.7L16 16.9L7 11.7L16 6.5Z" fill="#D97706" />
-    <path
-      d="M8 17.8L16 22.4L24 17.8"
-      stroke="#F5F4F0"
-      strokeWidth="2.2"
-      strokeLinecap="round"
-      strokeLinejoin="round"
-    />
-    <path
-      d="M8 22.3L16 26.8L24 22.3"
-      stroke="#F5F4F0"
-      strokeOpacity="0.65"
-      strokeWidth="2.2"
-      strokeLinecap="round"
-      strokeLinejoin="round"
-    />
+  <svg viewBox="0 0 1268 746" fill="currentColor" className={className} aria-hidden="true">
+    <path fillRule="evenodd" d="
+      M282 0 0 491.63 147.56 746H446.45L566.88 536.2 688.76 746H986.05L1268 254.37 1120.44 0H821.55L701.12 209.8 579.24 0Z
+      M525.44 45.83 161.97 679.14 52.96 491.45 308.76 45.83Z
+      M565.66 68.22 932.73 700.17H715.34L457.62 256.47Z
+      M1106.03 66.84 1215.04 254.53 972.54 677.08 863.52 489.39Z" />
   </svg>
 );
 

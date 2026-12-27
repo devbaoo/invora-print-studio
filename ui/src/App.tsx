@@ -860,7 +860,7 @@ export function App() {
     <div className="studio-app flex flex-col h-screen w-screen overflow-hidden">
       <header className="studio-header">
         <div className="studio-file">
-          <div className="studio-brand"><InvoraLogoMark className="w-8 h-8" /><span>{t.appName}</span></div>
+          <div className="studio-brand"><InvoraLogoMark className="w-8 h-auto shrink-0 text-black dark:text-white" /><span>{t.appName}</span></div>
           <button type="button" className="studio-open" onClick={handleBrowse}
             aria-label={model ? `${t.changeFile}: ${model.file_name}` : t.openFile} title={model?.file_name ?? t.openFile}>
             <FolderOpen/><span>{model?.file_name ?? t.openFile}</span>{model && <ChevronDown/>}

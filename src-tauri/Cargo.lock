@@ -2201,7 +2201,7 @@ dependencies = [
 
 [[package]]
 name = "invora-print-studio"
-version = "0.8.0"
+version = "0.8.1"
 dependencies = [
  "earcutr",
  "eframe",
@@ -2219,7 +2219,7 @@ dependencies = [
 
 [[package]]
 name = "invora-print-studio-app"
-version = "0.8.0"
+version = "0.8.1"
 dependencies = [
  "getrandom 0.4.4",
  "glam",
