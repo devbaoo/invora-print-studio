@@ -161,6 +161,16 @@ fn surface_result(detached: usize) -> MultiSplitResult {
 }
 
 #[test]
+fn unchanged_three_object_input_is_not_a_successful_split() {
+    let mut unchanged = surface_result(2);
+    unchanged.reports.clear();
+    unchanged.joint_pairs.clear();
+    unchanged.assembly_order.clear();
+    unchanged.warnings.push("No room for a joint".into());
+    assert!(prepare_multi(unchanged, false, false, 77).is_err());
+}
+
+#[test]
 fn complete_surface_result_is_published_with_its_id_order_and_source_frame() {
     let (dto, out) = prepare_multi(surface_result(2), true, false, 77).unwrap();
     assert_eq!((dto.result_id, dto.part_count), (77, 3));

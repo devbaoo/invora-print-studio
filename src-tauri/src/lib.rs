@@ -1104,9 +1104,6 @@ async fn split_multi_cmd(
         st.parts.clone()
     };
     let (surface, items) = cut_items(cuts)?;
-    if surface && parts.len() != 1 {
-        return Err("Đường tách bề mặt yêu cầu một khối liền.".into());
-    }
     let (packet, output) = tauri::async_runtime::spawn_blocking(move || -> Result<_, String> {
         let result = split_multi_ex(&parts, &items, arrange_plate && !surface, BED)?;
         let (dto, output) = prepare_multi(result, surface, arrange_plate, request_id)?;

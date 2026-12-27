@@ -260,6 +260,7 @@ export class SplitError extends Error {
     const match = /^seam:(\d+(?:,\d+)*)?:(loop|joint|damage|assembly):/.exec(raw);
     if (!match) {
       const vi: Record<string, string> = {
+        'No cut succeeded': 'Chưa tách được phần nào. Hãy vẽ ngang vùng dày hơn để có chỗ đặt khớp.',
         'Part exceeds build volume': 'Có phần vượt kích thước bàn in. Tách phần này thành các phần nhỏ hơn.',
         'Parts do not fit the plate; export assembled and use multiple plates': 'Không đủ chỗ trên bàn in. Tắt xếp bàn khi xuất và chia ra nhiều bàn trong phần mềm cắt lớp.',
         'Repair or orient the solid before cutting seams': 'Hãy sửa lưới hoặc hướng mặt trước khi tách.',
