@@ -77,3 +77,31 @@ test('quality plate edits expose nozzle and brim but never a companion filament 
   assert.match(html,/Bed brim \(mm\)/);
   assert.doesNotMatch(html,/Include Easy-Peel filament preset/i);
 });
+
+test('plate presets can be corrected while loading or failed; narrow nozzles offer only valid layers',()=>{
+  const renderNarrow = (patch={}) => renderToStaticMarkup(createElement(PresetTab, {lang:'en',
+    req:{...DEFAULT_PRESET_REQUEST,nozzle:'0.2'},catalog:[],crealityInstalled:true,printPlate:true,...patch}));
+  for (const patch of [{busy:true},{bundleError:'Bad layer'},{bundle:{...bundle,effective:{...bundle.effective,layer_height_mm:'0.20'}}}]) {
+    const html=renderNarrow(patch);
+    assert.match(html,/>Auto<\/button>/);
+    assert.match(html,/0\.10 mm/);
+    assert.doesNotMatch(html,/>0\.(08|12|16|20|24|28)<\/button>/);
+    assert.doesNotMatch(html,/<select[^>]+disabled/);
+    assert.equal(html.match(/<button[^>]* disabled=""/g)?.length,2);
+  }
+  assert.doesNotMatch(renderNarrow({bundle}),/<button[^>]* disabled=""/);
+});
+
+test('quality plates explicitly use one material and legacy users can still select interface material',()=>{
+  const plate = renderToStaticMarkup(createElement(PresetTab, {lang:'en',req:DEFAULT_PRESET_REQUEST,catalog:[],
+    crealityInstalled:true,printPlate:true,bundle}));
+  assert.match(plate,/Single material.*purge tower/i);
+  assert.match(plate,/>0.28<\/button>/);
+  for (const [nozzle,stock] of [['0.6','0.30'],['0.8','0.40']]) {
+    const html=renderToStaticMarkup(createElement(PresetTab,{lang:'en',req:{...DEFAULT_PRESET_REQUEST,nozzle},catalog:[],printPlate:true}));
+    assert.ok(html.includes(`${stock} mm`));
+    assert.doesNotMatch(html,/>0\.(08|12|16|20|24|28)<\/button>/);
+  }
+  assert.doesNotMatch(plate,/PETG \/ PLA|PLA \/ PETG/);
+  assert.match(render('en'),/PETG \/ PLA/);
+});

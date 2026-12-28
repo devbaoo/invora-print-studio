@@ -3,7 +3,7 @@ import { createUpdater } from './lib/updater';
 import { PrintBasis } from './components/PrintBasis';
 import { useLayoutProfile } from './lib/useLayoutProfile';
 import { ask } from '@tauri-apps/plugin-dialog';
-import { needsRepack, plateMembers, plateOptions, promptDestinations, rememberPlate, requiredMargin, resetWideBrims, reviewVisibility, writePreset, type PlateProfile } from './lib/plateLayout';
+import { initialPlateRequest, layerAllowed, needsRepack, plateMembers, plateOptions, promptDestinations, rememberPlate, requiredMargin, resetWideBrims, reviewVisibility, writePreset, type PlateProfile } from './lib/plateLayout';
 import { splitCopy } from './lib/splitCopy';
 import { CanvasTools, ShortcutSearch } from "./components/StudioChrome";
 import { strokeIntent, strokeGeometry, createSplitSession, canExport, cutMode, inspectPair, toggleHidden, sourceStroke, withSourceStroke, leavesDraft, openInitialDocument } from "./lib/splitSession";
@@ -195,7 +195,10 @@ export function App() {
   const layoutActive = profile.active && profile.input?.result_id === splitResult?.result_id;
   const printPlate = (reviewing && bedView) || (profileTab && layoutActive) ? plate : undefined;
   const visibility = reviewVisibility(reviewing,printPlate,{selectedPartId,isolatedPart,hiddenPartIds});
-  const profileError = profile.error && plateErrorMessage(profile.error,lang);
+  const badLayer = !!plate && !!profile.input && !layerAllowed(profile.input.req.nozzle,
+    profile.input.req.layer_height,profile.data?.bundle.effective.layer_height_mm);
+  const profileError = badLayer ? plateErrorMessage('PLATE_FIT: Invalid layer height for nozzle',lang)
+    : profile.error && plateErrorMessage(profile.error,lang);
   // Snapshot by original part index so packing can reorder plates or split an edited group.
   const members = plate && profile.input ? rememberPlate(savedMembers,plate,{
     req:profile.input.req, power:profile.input.power,
@@ -479,7 +482,7 @@ export function App() {
     const request = split ? profile.input?.req : req;
     if (!request || busyAction) return;
     if (split) {
-      if (!exportReady || unsafe || !data?.bundle.validation.valid || data.result_id !== splitResult?.result_id || data.plate_index !== plateIndex) return;
+      if (!exportReady || unsafe || badLayer || !data?.bundle.validation.valid || data.result_id !== splitResult?.result_id || data.plate_index !== plateIndex) return;
     } else if (sourceBusy || !model?.bundle?.validation.valid) return;
     const pending = writes.start();
     const valid = split ? profile.current() : sourceJobs.current();
@@ -493,10 +496,11 @@ export function App() {
         if (!path || !current()) return;
         if (!/\.json$/i.test(path)) path += '.json';
       }
-      const res = await writePreset(overwrite => install
-        ? installPreset(request,includeFilament,overwrite,data?.result_id,plateIndex)
+      const res = await writePreset((overwrite,confirmedPaths) => install
+        ? installPreset(request,includeFilament,overwrite,data?.result_id,plateIndex,confirmedPaths)
         : exportPreset(request,!path,path,overwrite,data?.result_id,plateIndex), current,
-      paths => ask(`${lang === 'vi' ? 'Ghi đè preset đã có?' : 'Replace the existing preset?'}\n${paths}`, {kind:'warning'}));
+      paths => ask(`${lang === 'vi' ? 'Ghi đè preset đã có?' : 'Replace the existing preset?'}\n${paths}`, {kind:'warning'}),
+      install ? 'install' : 'json');
       if (res && current()) {
         const success = install ? `Preset installed. Restart Creality Print to see it.` : `Preset saved: ${res.paths[0] ?? path}`;
         pushToast(res.ok ? 'ok' : 'err',res.ok && lang === 'en' && plate && data ? success : res.message);
@@ -690,7 +694,7 @@ export function App() {
     }));
     const current = session.start();
     const quality = surface && splitParams.arrange_plate;
-    const seed:PlateProfile = {req,power,margin:requiredMargin(req)};
+    const seed:PlateProfile = {req:quality ? initialPlateRequest(req) : req,power,margin:requiredMargin(req)};
     const prior = resetBrims ? resetWideBrims(members) : members;
     const profiles = prior.length === cuts.length + 1 ? prior : Array<PlateProfile>(cuts.length + 1).fill(seed);
     const selectedId = plate?.placements[0].part_index;
@@ -1189,7 +1193,7 @@ export function App() {
                   ? () => void runPreview(false,undefined,true) : undefined}
                 plateUI={plate && profile.input ? {
                   index:plateIndex,bed:bedView,unsafe,req:profile.input.req,
-                  installed:!!env?.creality.installed,ready:!busyAction && !!profile.data?.bundle.validation.valid,
+                  installed:!!env?.creality.installed,ready:!busyAction && !badLayer && !!profile.data?.bundle.validation.valid,
                   material:env?.catalog.find(c => c.material === profile.input?.req.material)?.name,
                   data:profile.data,error:profileError,onChoose:choosePlate,
                   onOptimize:() => void runPreview(false),

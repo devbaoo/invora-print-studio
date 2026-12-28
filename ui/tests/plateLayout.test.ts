@@ -106,3 +106,60 @@ test('brim parsing matches string-array overrides and native f32 tolerance; reco
   assert.equal(reset[0],base);
   assert.equal(custom.req.brim_width_mm,70);
 });
+
+test('installation only confirms the exact list, including commas, quotes and Unicode paths',async()=>{
+  const paths = ['C:\\User 1\\Bàn, 01.json','C:\\User 2\\Bàn, 01.info'];
+  const calls:unknown[]=[];
+  const result=await writePreset(async (overwrite,approved)=>{
+    calls.push([overwrite,approved]);
+    if(!overwrite) throw new Error('PRESET_EXISTS: '+JSON.stringify(paths));
+    return 'done';
+  },()=>true,async text=>{assert.equal(text,paths.join('\n'));return true;},'install');
+  assert.equal(result,'done');
+  assert.deepEqual(calls,[[false,undefined],[true,paths]]);
+  for (const bad of ['[]','{"path":"wrong"}','[123]','[""]','bad']) {
+    let count=0;
+    await assert.rejects(writePreset(async ()=>{count++;throw `PRESET_EXISTS:${bad}`;},()=>true,
+      async ()=>assert.fail('must not ask for unverified paths'),'install'));
+    assert.equal(count,1);
+  }
+});
+
+test('plain JSON collisions keep their message and never authorize install paths',async()=>{
+  const result=await writePreset(async (overwrite,approved)=>{
+    assert.equal(approved,undefined);
+    if(!overwrite) throw 'PRESET_EXISTS: file already exists: C:\\Data\\a.json';
+    return 'done';
+  },()=>true,async text=>{assert.equal(text,'file already exists: C:\\Data\\a.json');return true;},'json');
+  assert.equal(result,'done');
+});
+
+test('nozzle selection resets only incompatible layer heights and checks generated auto output',async()=>{
+  const { layerAllowed, nozzlePatch } = await import('../src/lib/plateLayout.ts');
+  assert.equal(layerAllowed('0.2','Lh016'),true);
+  assert.equal(layerAllowed('0.2','Lh020'),false);
+  assert.equal(layerAllowed('0.2','Auto'),true);
+  assert.equal(layerAllowed('0.2','Auto','0.20'),false);
+  assert.equal(layerAllowed('0.2','Auto','0.16'),true);
+  assert.equal(layerAllowed('0.4','Lh028','0.28'),true);
+  assert.deepEqual(nozzlePatch('0.2','Lh024'),{nozzle:'0.2',layer_height:'Auto'});
+  assert.deepEqual(nozzlePatch('0.4','Lh024'),{nozzle:'0.4',layer_height:'Lh024'});
+});
+
+test('quality seed removes tower and interface selections without changing source or unrelated settings',async()=>{
+  const { initialPlateRequest, nozzlePatch } = await import('../src/lib/plateLayout.ts');
+  const source = {...req,nozzle:'0.2',layer_height:'Lh024',support_interface_material:'PlaForPetg',
+    support_interface_filament_slot:2,color_mode_override:'multicolor-cfs',estimated_swaps_override:31,
+    custom_overrides:{support_interface_filament:'2',enable_prime_tower:'1',wall_loops:'4'}};
+  const plate = initialPlateRequest(source);
+  assert.equal(plate.layer_height,'Auto');
+  assert.equal(plate.support_interface_material,'Same');
+  assert.equal(plate.support_interface_filament_slot,null);
+  assert.equal(plate.color_mode_override,'single');
+  assert.equal(plate.estimated_swaps_override,0);
+  assert.deepEqual(plate.custom_overrides,{wall_loops:'4'});
+  assert.equal(source.support_interface_material,'PlaForPetg');
+  assert.equal(source.custom_overrides.enable_prime_tower,'1');
+  assert.equal(initialPlateRequest({...req,layer_height:'Lh012'}).layer_height,'Lh012');
+  for (const nozzle of ['0.2','0.6','0.8']) assert.equal(nozzlePatch(nozzle,'Lh012').layer_height,'Auto');
+});

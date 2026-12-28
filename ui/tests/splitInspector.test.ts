@@ -222,6 +222,7 @@ test('bed review replaces exploded assembly, shows only current plate and distin
   const props = {showSplit:true, result:arranged, plateUI};
   const html=render(props);
   assert.match(text(html), /Bàn in.*Bàn 2 \/ 2.*Tối ưu lại/);
+  assert.match(text(html),/Một vật liệu.*tháp xả/);
   assert.match(text(html), /SPARKX Ban 02.*Cài preset.*Xuất 2 tệp 3MF/);
   assert.doesNotMatch(html, /type="range"|Đầu và cổ/);
   assert.match(html, /aria-label="Bàn sau"[^>]*disabled/);
@@ -236,6 +237,9 @@ test('missing Creality offers JSON, failed presets allow 3MF, insufficient margi
   const page = (patch={}) => render({lang:'en',showSplit:true,result:arranged,plateUI:{...plateUI,...patch}});
   const disabled = (html:string,label:string) => html.match(/<button[^>]*>[\s\S]*?<\/button>/g)?.find(b=>b.includes(label))?.includes('disabled');
   assert.match(text(page({installed:false})),/Save JSON/);
+  const loading=render({lang:'en',showSplit:true,result:arranged,analyzingResult:true,plateUI:{...plateUI,ready:false,data:undefined}});
+  assert.equal(disabled(loading,'Review preset'),false);
+  assert.equal(disabled(loading,'Export 2 3MF files'),false);
   const failed=page({error:'Preset unavailable',ready:false,data:undefined});
   assert.equal(disabled(failed,'Install preset'),true);
   assert.equal(disabled(failed,'Export 2 3MF files'),false);
@@ -258,6 +262,20 @@ test('plate fit failures identify the affected part and give the operator a next
     const message=SplitError.from(`PLATE_FIT: ${reason}`,'vi').message;
     assert.doesNotMatch(message,/PLATE_FIT|Invalid|exceeds|tách nhỏ/);
     assert.ok(message.length > 10);
+  }
+});
+
+test('plate-specific errors explain compatible layer settings and JSON fallback in both languages',async()=>{
+  const {plateErrorMessage} = await vite.ssrLoadModule('/src/lib/api.ts');
+  for (const lang of ['vi','en']) {
+    const missing=plateErrorMessage('PLATE_FIT: Missing Creality base preset',lang);
+    const layer=plateErrorMessage('PLATE_FIT: Invalid layer height for nozzle',lang);
+    assert.match(layer,/80%/);
+    const purge=plateErrorMessage('PLATE_FIT: Purge tower not reserved',lang);
+    assert.match(purge,lang==='vi'?/tháp xả/i:/purge tower/i);
+    assert.match(missing,/JSON/);
+    assert.match(missing,lang==='vi'?/đầu phun/i:/nozzle/i);
+    assert.doesNotMatch(missing,/No safe placement|Không thể xếp/);
   }
 });
 
@@ -285,6 +303,12 @@ test('native IPC uses the same plate for analysis, process write and export and 
     assert.equal(calls[2].args.plateIndex,1);
     assert.deepEqual(calls[3].args.confirmedPaths,['a.3mf']);
     assert.equal(calls[3].args.overwrite,true);
+    assert.deepEqual(calls[1].args.confirmedPaths,[]);
+    const approved=['C:\\user\\process.json','C:\\user\\process.info'];
+    await api.installPreset(req,false,true,fake.result_id,1,approved);
+    assert.equal(calls[4].args.overwrite,true);
+    assert.deepEqual(calls[4].args.confirmedPaths,approved);
+    assert.deepEqual(calls[4].args.target,calls[0].args.target);
     await api.invalidateSplit();
     await assert.rejects(api.installPreset(req,false,false,fake.result_id,1));
     await assert.rejects(api.exportSplit(null,true,false,fake.result_id,1));

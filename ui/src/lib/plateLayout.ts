@@ -1,5 +1,5 @@
 import { Matrix4, Quaternion, Vector3 } from 'three';
-import type { EffectiveSummary, Lang, Placement, PlateOptions, PowerSettings, PresetRequest, PrintPlate } from './types';
+import type { EffectiveSummary, Lang, LayerHeightChoice, Placement, PlateOptions, PowerSettings, PresetRequest, PrintPlate } from './types';
 
 export const PLATE_MM = 260;
 // CAD bed coordinates start at the front left. Scene origin is the bed centre, Y up.
@@ -16,6 +16,28 @@ export function reviewVisibility(reviewing:boolean, plate:PrintPlate|undefined, 
   if (!reviewing || (plate && selection.isolatedPart !== null &&
     !plate.placements.some(p => p.part_index === selection.isolatedPart))) return showEntirePlate;
   return selection;
+}
+
+export function layerAllowed(nozzle:string, choice:LayerHeightChoice, effective?:string) {
+  const max = Number(nozzle) * 0.8;
+  const fits = (mm:number) => mm > 0 && mm <= max;
+  // Lh016 is 16 hundredths of a millimetre. Auto must also fit once analyzed.
+  return (choice === 'Auto' || fits(Number(choice.slice(2)) / 100)) &&
+    (effective === undefined || fits(Number(effective)));
+}
+export const stockLayer:Record<string,string> = {'0.2':'0.10','0.6':'0.30','0.8':'0.40'};
+export function nozzlePatch(nozzle:string, layer_height:LayerHeightChoice):Partial<PresetRequest> {
+  return {nozzle,layer_height:!stockLayer[nozzle] && layerAllowed(nozzle,layer_height) ? layer_height : 'Auto'};
+}
+
+/** Plate packing reserves brim/support clearance, not a second-material purge tower. */
+export function initialPlateRequest(req:PresetRequest):PresetRequest {
+  const incompatible = new Set(['enable_prime_tower','support_interface_filament','support_filament','layer_height']);
+  return {
+    ...req,...nozzlePatch(req.nozzle,req.layer_height),color_mode_override:'single',estimated_swaps_override:0,
+    support_interface_material:'Same',support_interface_filament_slot:null,
+    custom_overrides:Object.fromEntries(Object.entries(req.custom_overrides).filter(([k]) => !incompatible.has(k.trim()))),
+  };
 }
 
 export type PlateProfile = { req:PresetRequest; power:PowerSettings; margin:number };
@@ -86,13 +108,24 @@ export async function promptDestinations({paths,existing}:Destinations, lang:Lan
   if (existing.length) message.push('',vi ? 'Ghi đè các tệp đã có?' : 'Replace these existing files?', ...existing);
   return await ask(message.join('\n')) ? existing.length > 0 : null;
 }
-export async function writePreset<T>(write:(overwrite:boolean)=>Promise<T>, current:()=>boolean, ask:Ask) {
+export async function writePreset<T>(write:(overwrite:boolean, confirmedPaths?:string[])=>Promise<T>,
+  current:()=>boolean, ask:Ask, kind:'install'|'json'='json') {
   if (!current()) return null;
   try { return await write(false); }
   catch (err) {
     const message = err instanceof Error ? err.message : String(err);
     if (!message.startsWith('PRESET_EXISTS:')) throw err;
-    if (!current() || !await ask(message.slice('PRESET_EXISTS:'.length).trim()) || !current()) return null;
-    return write(true);
+    if (!current()) return null;
+    const detail = message.slice('PRESET_EXISTS:'.length).trim();
+    let paths:string[]|undefined;
+    if (kind === 'install') {
+      // Only the native list is authoritative. Never parse paths from formatted error text.
+      const decoded:unknown = JSON.parse(detail);
+      if (!Array.isArray(decoded) || !decoded.length || decoded.some(path =>
+        typeof path !== 'string' || !path.trim() || /[\r\n\0]/.test(path))) throw err;
+      paths = decoded;
+    }
+    if (!await ask(paths ? paths.join('\n') : detail) || !current()) return null;
+    return write(true,paths);
   }
 }

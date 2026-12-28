@@ -68,6 +68,8 @@ export function splitCopy(lang: Lang) {
     prevPlate: vi ? 'Bàn trước' : 'Previous plate',
     nextPlate: vi ? 'Bàn sau' : 'Next plate',
     optimize: vi ? 'Tối ưu lại' : 'Optimize again',
+    singleMaterial: vi ? 'Một vật liệu. Nếu cần tháp xả, hãy xếp lại trong phần mềm cắt lớp.'
+      : 'Single material. If you need a purge tower, rearrange in the slicer.',
     quality: vi ? 'Ưu tiên chất lượng' : 'Quality first',
     clearance: vi ? 'Brim vượt lề bàn. Tối ưu lại trước khi xuất hoặc cài preset.' : 'Brim exceeds plate clearance. Optimize again before exporting or installing.',
     resetProfiles: vi ? 'Đường cắt đã thay đổi. Hãy kiểm tra lại preset từng bàn.' : 'Cuts changed. Review each plate’s preset again.',

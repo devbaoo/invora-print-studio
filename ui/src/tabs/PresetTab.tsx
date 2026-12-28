@@ -11,6 +11,8 @@ import type {
   SupportModeOverride,
 } from "../lib/types";
 import { COPY } from "../lib/i18n";
+import { layerAllowed, nozzlePatch, stockLayer } from '../lib/plateLayout';
+import { splitCopy } from '../lib/splitCopy';
 import {
   SegmentedControl,
   StatusBadge,
@@ -41,6 +43,7 @@ const LAYER_OPTIONS: { value: LayerHeightChoice; label: string }[] = [
   { value: "Lh024", label: "0.24" },
 ];
 
+const PLATE_LAYERS = [...LAYER_OPTIONS, {value:'Lh028' as const,label:'0.28'}];
 const SUPPORT_OPTIONS: { value: SupportModeOverride; label: string }[] = [
   { value: "Auto", label: "Auto" },
   { value: "Off", label: "Off" },
@@ -99,7 +102,9 @@ export const PresetTab: React.FC<PresetTabProps> = ({
       ]
     : [];
 
-  const blocked = busy || !!bundleError || !bundle?.validation.valid || nameDraft !== externalName;
+  const autoLayer = printPlate && stockLayer[req.nozzle];
+  const badLayer = printPlate && !layerAllowed(req.nozzle,req.layer_height,eff?.layer_height_mm);
+  const blocked = busy || badLayer || !!bundleError || !bundle?.validation.valid || nameDraft !== externalName;
   const notices = [...new Map((bundle?.notices ?? []).map(n => [n.code, n])).values()];
   return (
     <div className="space-y-5">
@@ -154,7 +159,7 @@ export const PresetTab: React.FC<PresetTabProps> = ({
       {printPlate && <div className="grid grid-cols-2 gap-3 text-xs font-medium">
         <label>{lang === 'vi' ? 'Đầu phun' : 'Nozzle'}
           <select value={req.nozzle} className="studio-btn mt-1.5 w-full rounded-lg p-2 text-[13px]"
-            onChange={e=>onUpdateReq({nozzle:e.target.value})}>
+            onChange={e=>onUpdateReq(nozzlePatch(e.target.value,req.layer_height))}>
             {['0.2','0.4','0.6','0.8'].map(n => <option key={n} value={n}>{Number(n).toLocaleString(lang)} mm</option>)}
           </select>
         </label>
@@ -173,7 +178,7 @@ export const PresetTab: React.FC<PresetTabProps> = ({
           <span className="text-xs font-medium" style={{ color: "var(--studio-ink-secondary)" }}>
             {t.layerHeight}
           </span>
-          {eff && (
+          {eff && !autoLayer && (
             <span className="font-mono-num text-[11.5px]" style={{ color: "var(--studio-accent-ink)" }}>
               {eff.layer_height_mm} mm
             </span>
@@ -181,10 +186,14 @@ export const PresetTab: React.FC<PresetTabProps> = ({
         </div>
         <SegmentedControl
           compact
-          options={LAYER_OPTIONS}
+          options={autoLayer ? [LAYER_OPTIONS[0]] : printPlate ? PLATE_LAYERS.filter(o => layerAllowed(req.nozzle,o.value)) : LAYER_OPTIONS}
           value={req.layer_height}
           onChange={(layer_height) => onUpdateReq({ layer_height })}
         />
+        {printPlate && <p className="text-xs" style={{color:badLayer ? 'var(--studio-warn)' : 'var(--studio-ink-secondary)'}}>
+          {autoLayer && <>{lang === 'vi' ? 'Lớp mặc định' : 'Stock layer'}: {lang === 'vi' ? autoLayer.replace('.',',') : autoLayer} mm. </>}
+          {lang === 'vi' ? 'Chiều cao lớp tối đa' : 'Maximum layer height'}: {(Number(req.nozzle)*0.8).toLocaleString(lang)} mm (80%).
+        </p>}
       </div>
 
       {/* Support mode 2x3 clean pill grid */}
@@ -226,7 +235,9 @@ export const PresetTab: React.FC<PresetTabProps> = ({
         <span className="text-xs font-medium block" style={{ color: "var(--studio-ink-secondary)" }}>
           {t.interface}
         </span>
-        <SegmentedControl<SupportInterfaceMaterial>
+        {printPlate ? <p className="text-xs" style={{color:'var(--studio-ink-secondary)'}}>
+          {t.sameMat}. {splitCopy(lang).singleMaterial}
+        </p> : <SegmentedControl<SupportInterfaceMaterial>
           compact
           options={[
             { value: "Same", label: t.sameMat },
@@ -235,7 +246,7 @@ export const PresetTab: React.FC<PresetTabProps> = ({
           ]}
           value={req.support_interface_material}
           onChange={(support_interface_material) => onUpdateReq({ support_interface_material })}
-        />
+        />}
       </div>
 
       {/* Light colors toggle */}

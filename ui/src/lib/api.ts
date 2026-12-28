@@ -190,6 +190,7 @@ export async function installPreset(
   overwrite: boolean,
   resultId?: number | null,
   plateIndex = 0,
+  confirmedPaths: string[] = [],
 ): Promise<ActionOutcomeDto> {
   const target = presetTarget(resultId, plateIndex);
   if (!isTauriRuntime()) {
@@ -202,7 +203,8 @@ export async function installPreset(
   return invoke<ActionOutcomeDto>("install_preset_cmd", {
     req,
     includeFilament,
-    overwrite,
+    overwrite: overwrite && confirmedPaths.length > 0,
+    confirmedPaths: overwrite ? confirmedPaths : [],
     target,
   });
 }
@@ -264,6 +266,15 @@ export function plateErrorMessage(error:unknown, lang:Lang) {
   const raw = error instanceof Error ? error.message : String(error);
   if (!raw.startsWith('PLATE_FIT:')) return raw;
   const detail = raw.slice('PLATE_FIT:'.length).trim();
+  if (detail === 'Invalid layer height for nozzle') return lang === 'vi'
+    ? 'Chọn Auto hoặc chiều cao lớp không quá 80% đường kính đầu phun.'
+    : 'Choose Auto or a layer height no greater than 80% of the nozzle diameter.';
+  if (detail === 'Purge tower not reserved') return lang === 'vi'
+    ? 'Bàn chưa chừa chỗ cho tháp xả. Chọn một vật liệu hoặc xếp lại trong phần mềm cắt lớp.'
+    : 'No space reserved for a purge tower. Use one material or rearrange in the slicer.';
+  if (detail === 'Missing Creality base preset') return lang === 'vi'
+    ? 'Thiếu preset gốc của Creality. Chọn đầu phun và chiều cao lớp đã cài hoặc xuất JSON trong mục Preset.'
+    : 'Creality base preset not found. Choose an installed nozzle and layer combination or save JSON in Presets.';
   if (Object.hasOwn(plateErrorsVi,detail)) return lang === 'vi' ? plateErrorsVi[detail] : detail;
   const name = detail.replace(/: (no stable pose fits; split smaller or adjust orientation|placement outside reserved space)$/, '');
   return lang === 'vi'

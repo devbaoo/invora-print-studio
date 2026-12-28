@@ -137,9 +137,9 @@ export function SplitReview(p: SplitTabProps & { result: MultiSplitResponseDto }
       {ui && plates.length > 1 && <p>{t.currentOnly(ui.index + 1)}</p>}
       <div className="si-actions si-review-actions">
         <button className="si-button" onClick={() => p.onToggleSplitView(false)}><ArrowLeft />{t.back}</button>
-        <button className="si-button" onClick={p.onAnalyzeResult} disabled={!p.canExport || p.analyzingResult}
-          aria-busy={p.analyzingResult} title={t.analyzeHint}>
-          <ChartColumn />{p.analyzingResult ? t.analyzing : ui ? t.editPreset : t.analyze}
+        <button className="si-button" onClick={p.onAnalyzeResult} disabled={!p.canExport || (!ui && p.analyzingResult)}
+          aria-busy={!ui && p.analyzingResult} title={t.analyzeHint}>
+          <ChartColumn />{ui ? t.editPreset : p.analyzingResult ? t.analyzing : t.analyze}
         </button>
       </div>
       <div className="si-actions">
@@ -160,6 +160,7 @@ function PlateSummary({ui,lang,busy}:{ui:PlateControls;lang:Lang;busy:boolean}) 
     <div className="si-line"><strong>{ui.material ?? req.material} · {Number(req.nozzle).toLocaleString(lang)} mm</strong>
       <span>{t.estimate}</span>
     </div>
+    <p>{t.singleMaterial}</p>
     {busy ? <p role="status">{t.analyzing}</p> : ui.error ? <p role="alert">{ui.error}</p> : data && eff && <>
       <p>{eff.preset_name}</p>
       <div className="si-line"><span>{eff.layer_height_mm} mm · {eff.wall_loops} {lang === 'vi' ? 'vách' : 'walls'} · {eff.infill_density_pct}%</span>
