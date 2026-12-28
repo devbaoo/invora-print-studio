@@ -6,6 +6,7 @@ pub mod installer;
 pub mod mesh;
 pub mod preset;
 pub mod preview3d;
+pub mod print_layout;
 pub mod slicer;
 pub mod solidcraft;
 pub mod splitter;
