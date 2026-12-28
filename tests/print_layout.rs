@@ -195,8 +195,7 @@ fn refuses_balancing_a_tall_sliver_and_flags_a_rounded_base() {
     assert!(p.caution && p.contact_mm2 < 50.);
 }
 
-#[test]
-fn a_two_ended_post_cannot_stand_only_on_pegs() {
+fn two_ended_post() -> (MultiSplitResult, usize) {
     let source = assembly(vec![block(24., 24., 100.)]);
     let input = vec![source.parts[0].part.clone()];
     let mut cuts = vec![];
@@ -238,6 +237,52 @@ fn a_two_ended_post_cannot_stand_only_on_pegs() {
         r.parts[outer[i]].part.mesh = block(20., 20., 20.);
     }
     r.parts[mid].part.mesh = body;
+    (r, mid)
+}
+
+#[test]
+fn floating_shoulders_in_the_first_layer_do_not_rescue_peg_only_contact() {
+    let (mut r, mid) = two_ended_post();
+    let bed = [40., 40., 100.]; // Both 24 mm shoulders fit exactly. No tilt allowed.
+    let mesh = &mut r.parts[mid].part.mesh;
+    for v in &mut mesh.v {
+        if v.z.abs() > 24. {
+            v.z = v.z.signum() * 24.19;
+        }
+    }
+    assert!(
+        plan(&r, bed, &[], &[]).is_err(),
+        "floating shoulder counted as a bed contact"
+    );
+}
+
+#[test]
+fn coarse_facets_with_only_peg_vertices_on_bed_are_not_support() {
+    let (mut r, mid) = two_ended_post();
+    let mut body = block(24., 24., 48.);
+    body.t.drain(..4);
+    for (base, sign) in [(0, -1.), (4, 1.)] {
+        let tip = body.v.len() as u32;
+        body.v.push(Vec3::Z * sign * 24.19);
+        for i in 0..4 {
+            let mut tri = [base + i, base + (i + 1) % 4, tip];
+            if sign < 0. {
+                tri.swap(0, 1);
+            }
+            body.t.push(tri);
+        }
+    }
+    assert!(body.is_watertight());
+    r.parts[mid].part.mesh = body;
+    assert!(
+        plan(&r, [40., 40., 100.], &[], &[]).is_err(),
+        "coarse triangle centroid is not a contact witness"
+    );
+}
+
+#[test]
+fn a_two_ended_post_cannot_stand_only_on_pegs() {
+    let (mut r, mid) = two_ended_post();
     assert!(plan(&r, [44., 44., 100.], &[], &[]).is_err());
     let plates = plan(&r, BED, &[], &[]).unwrap();
     let p = plates

@@ -432,6 +432,7 @@ impl<'a> Model<'a> {
         let up = q.conjugate() * Vec3::Z;
         let mut base = vec![];
         let mut contact = 0.;
+        let mut touches_bed = false;
         let mut overhang = 0.;
         let mut detail_loss = 0.;
         let mut detail_total = 0.;
@@ -451,7 +452,17 @@ impl<'a> Model<'a> {
                 if a.dot(up).min(b.dot(up)).min(c.dot(up)) <= lo.z + LAYER
                     && !self.joints.iter().any(|j| j.on_peg((a + b + c) / 3.))
                 {
-                    bearing = clip_layer([a, b, c].map(|v| q * v - lo), &mut base);
+                    let vertices = [a, b, c];
+                    let placed = vertices.map(|v| q * v - lo);
+                    bearing = clip_layer(placed, &mut base);
+                    // First-layer area estimates adhesion, not actual contact. A
+                    // curved foot can touch at one point, but that point must
+                    // belong to a bearing facet and not be part of a peg.
+                    if bearing > 0. && !touches_bed {
+                        touches_bed = vertices.into_iter().zip(placed).any(|(v, p)| {
+                            p.z.abs() <= EPS && !self.joints.iter().any(|j| j.on_peg(v))
+                        });
+                    }
                     contact += bearing;
                 }
                 let unsupported = (area - bearing / (-nz)).max(0.);
@@ -465,7 +476,7 @@ impl<'a> Model<'a> {
             detail_loss += area * detail * (0.25 * stairs + (-nz).max(0.) * (1. - bearing / area));
             detail_total += area * detail;
         }
-        if contact < 0.25 {
+        if !touches_bed || contact < 0.25 {
             return None;
         }
         let inset = stability(&mut base, (q * self.com - lo).truncate())?;
@@ -543,10 +554,27 @@ fn clip_layer(tri: [Vec3; 3], points: &mut Vec<Vec2>) -> f32 {
         a = b;
     }
     let polygon = &points[start..];
-    polygon
+    let area: f32 = polygon
         .windows(3)
         .map(|p| (p[1] - polygon[0]).perp_dot(p[2] - polygon[0]).abs() * 0.5)
-        .sum()
+        .sum();
+    if area <= EPS * EPS {
+        points.truncate(start);
+        return 0.;
+    }
+    area
+}
+
+#[test]
+fn a_zero_area_clip_cannot_extend_the_support_polygon() {
+    let mut base = vec![Vec2::ZERO];
+    let edge = [
+        Vec3::new(10., 0., LAYER),
+        Vec3::new(11., 0., LAYER),
+        Vec3::new(10., 1., 1.),
+    ];
+    assert_eq!(clip_layer(edge, &mut base), 0.);
+    assert_eq!(base, [Vec2::ZERO]);
 }
 
 // Signed distance of the projected mass centre to the convex support boundary.
