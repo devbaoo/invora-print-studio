@@ -22,6 +22,11 @@ pub fn find_solidcraft() -> Option<PathBuf> {
 /// Writes `dest_3mf`; with `launch_app`, also reveals it in Explorer and starts SolidCraft (its CLI only opens .sc/.step, so no file arg).
 pub fn export_and_launch_solidcraft(parts: &[(&str, &Mesh)], dest_3mf: &Path, launch_app: bool) -> Result<SolidCraftLaunchOutcome, String> {
     crate::mesh::write_3mf(dest_3mf, parts)?;
+    Ok(open_exported_3mf(dest_3mf, launch_app))
+}
+
+/// Use an already published plate without rewriting the confirmed destination.
+pub fn open_exported_3mf(dest_3mf: &Path, launch_app: bool) -> SolidCraftLaunchOutcome {
     let exe_path = find_solidcraft();
     let (mut launched, mut revealed_in_explorer) = (false, false);
     if launch_app {
@@ -34,7 +39,7 @@ pub fn export_and_launch_solidcraft(parts: &[(&str, &Mesh)], dest_3mf: &Path, la
     if launch_app && exe_path.is_none() {
         message.push_str(" (SolidCraft not found; set INVORA_SOLIDCRAFT)");
     }
-    Ok(SolidCraftLaunchOutcome { exe_path, exported_3mf: dest_3mf.to_path_buf(), launched, revealed_in_explorer, message })
+    SolidCraftLaunchOutcome { exe_path, exported_3mf: dest_3mf.to_path_buf(), launched, revealed_in_explorer, message }
 }
 
 #[cfg(test)]

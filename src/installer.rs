@@ -274,8 +274,9 @@ fn install_into_subfolder(
     if !overwrite {
         let existing: Vec<String> = planned
             .iter()
-            .filter(|(jp, _)| jp.exists())
-            .map(|(jp, _)| jp.display().to_string())
+            .flat_map(|(jp, info)| [jp, info])
+            .filter(|path| path.exists())
+            .map(|path| path.display().to_string())
             .collect();
         if !existing.is_empty() {
             return Err(format!(

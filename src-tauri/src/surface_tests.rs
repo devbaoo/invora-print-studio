@@ -171,7 +171,15 @@ fn drawn(
     intent: &str,
 ) -> Result<CutSpecDto, String> {
     let pts: Vec<_> = strokes.concat();
-    drawn_cut(body, &pts, &vec![-Vec3::Y; pts.len()], view, None, intent, strokes)
+    drawn_cut(
+        body,
+        &pts,
+        &vec![-Vec3::Y; pts.len()],
+        view,
+        None,
+        intent,
+        strokes,
+    )
 }
 
 fn assert_splits_into_two(body: &[PartMesh], dto: CutSpecDto) {
@@ -179,7 +187,14 @@ fn assert_splits_into_two(body: &[PartMesh], dto: CutSpecDto) {
     let (surface, cuts) = cut_items(vec![dto]).unwrap();
     let result = split_multi_ex(body, &cuts, false, BED).unwrap();
     let (preview, output) = prepare_multi(result, surface, true, 2).unwrap();
-    assert_eq!((preview.part_count, preview.reports.len(), output.parts.len()), (2, 1, 2));
+    assert_eq!(
+        (
+            preview.part_count,
+            preview.reports.len(),
+            output.parts.len()
+        ),
+        (2, 1, 2)
+    );
 }
 
 #[test]
@@ -201,8 +216,12 @@ fn separate_strokes_align_into_one_seam_instead_of_being_bridged() {
         assert_splits_into_two(&body, dto);
     }
     // Auto also completes strokes that read as one open line on a single face.
-    let left: Vec<_> = [4., 8., 12., 16., 20., 24.].map(|x| Vec3::new(x, 0., 30.)).to_vec();
-    let right: Vec<_> = [56., 52., 48., 44., 40., 36.].map(|x| Vec3::new(x, 0., 30.)).to_vec();
+    let left: Vec<_> = [4., 8., 12., 16., 20., 24.]
+        .map(|x| Vec3::new(x, 0., 30.))
+        .to_vec();
+    let right: Vec<_> = [56., 52., 48., 44., 40., 36.]
+        .map(|x| Vec3::new(x, 0., 30.))
+        .to_vec();
     for intent in ["complete", "auto"] {
         let dto = drawn(&body, &[left.clone(), right.clone()], Vec3::Y, intent).unwrap();
         assert!(dto.stroke.as_ref().unwrap().iter().any(|p| p[1] > 59.));
@@ -219,7 +238,11 @@ fn separate_strokes_align_into_one_seam_instead_of_being_bridged() {
 #[test]
 fn two_tiny_specks_with_a_huge_gap_are_refused_not_bridged() {
     let body = cube();
-    let speck = |x: f32| (0..3).map(|i| Vec3::new(x + i as f32, 0., 30.)).collect::<Vec<_>>();
+    let speck = |x: f32| {
+        (0..3)
+            .map(|i| Vec3::new(x + i as f32, 0., 30.))
+            .collect::<Vec<_>>()
+    };
     for intent in ["complete", "auto"] {
         let e = drawn(&body, &[speck(4.), speck(54.)], Vec3::Y, intent).unwrap_err();
         assert!(e.starts_with("seam::loop:"), "{intent}: {e}");
@@ -411,15 +434,22 @@ fn surface_desktop_roundtrip() {
     let path = dir.join("arranged.3mf");
     let parts = export.export_parts(true);
     assert!(matches!(parts, std::borrow::Cow::Borrowed(_)));
-    let named: Vec<_> = parts.iter().map(|p| (p.name.as_str(), &p.mesh)).collect();
-    write_3mf(&path, &named).unwrap();
-    let restored = invora_print_studio::load_parts(&path).unwrap();
-    assert_eq!(restored.len(), 6);
-    for p in restored {
-        let (lo, hi) = p.mesh.bbox().unwrap();
-        assert!(p.mesh.is_watertight());
-        assert!(lo.min_element() >= -1e-4 && lo.z.abs() < 1e-4 && hi.cmple(Vec3::from(BED)).all());
+    let paths = plates::save(&export, Some(&input), &path, 0, false, true, &[]).unwrap();
+    assert_eq!(paths.len(), preview.plates.len());
+    let mut count = 0;
+    for (index, path) in paths.iter().enumerate() {
+        let restored = invora_print_studio::load_parts(path).unwrap();
+        assert_eq!(restored.len(), preview.plates[index].placements.len());
+        count += restored.len();
+        for p in restored {
+            let (lo, hi) = p.mesh.bbox().unwrap();
+            assert!(p.mesh.is_watertight());
+            assert!(
+                lo.min_element() >= -1e-4 && lo.z.abs() < 1e-4 && hi.cmple(Vec3::from(BED)).all()
+            );
+        }
     }
+    assert_eq!(count, 6);
     let packet = preview_packet(preview, |r| &mut r.preview_parts).unwrap();
     std::fs::write(dir.join("packet.bin"), packet).unwrap();
 }
@@ -437,13 +467,15 @@ fn stale_reanalysis_never_uses_source_metrics_or_overwrites_a_newer_layout() {
     let old = AnalysisTarget {
         result_id: 77,
         analysis_id: 1,
+        plate_index: 0,
     };
     let now = AnalysisTarget {
         result_id: 77,
         analysis_id: 2,
+        plate_index: 0,
     };
     let output = st.geometry.begin_analysis(old).unwrap();
-    let data = analyze_output(&output, &req, true).unwrap();
+    let data = layout::analyze_plate(&output, &req, true, 0).unwrap();
     assert!(!data.smooth, "must use exactly the export policy for seams");
     st.geometry.begin_analysis(now).unwrap();
     assert!(st
@@ -547,52 +579,316 @@ fn waist_preset_matches_reopened_plate_and_uses_no_source_slicer_data() {
     st.geometry.finish_load(1).unwrap();
     st.geometry.start_split(1, 42).unwrap();
     st.geometry.publish(1, 42, export).unwrap();
+    let output = st.geometry.for_export(42).unwrap();
+    let path = dir.join("waist-bridge.3mf");
+    let paths = plates::save(output, Some(&input), &path, 0, false, true, &[]).unwrap();
+    assert_eq!(paths.len(), preview.plates.len());
+    assert_eq!(output.joints.count, 6);
+    let mut seen = vec![];
+    let mut profile_names = std::collections::HashSet::new();
+    for (index, path) in paths.iter().enumerate() {
+        let target = AnalysisTarget {
+            result_id: 42,
+            analysis_id: index as u64 + 1,
+            plate_index: index,
+        };
+        let output = st.geometry.begin_analysis(target).unwrap();
+        let data = layout::analyze_plate(&output, &req, true, index).unwrap();
+        let direct = finish_analysis(&mut st, target, &req, &power, data).unwrap();
+        let poses = &preview.plates[index].placements;
+        assert!(direct.arranged && !direct.smooth);
+        assert_eq!(direct.mesh_summary.part_count, poses.len());
+        assert!(direct.min_wall_mm.unwrap() >= 1.6);
+        assert!(profile_names.insert(direct.bundle.effective.preset_name.clone()));
+        let restored = invora_print_studio::load_parts(path).unwrap();
+        assert_eq!(restored.len(), poses.len());
+        for (p, pose) in restored.iter().zip(poses) {
+            seen.push(pose.part_index);
+            let src = &preview.preview_parts[pose.part_index];
+            assert_eq!(p.mesh.t.len(), src.triangle_count);
+            assert!(p.mesh.is_watertight());
+            let q = glam::Quat::from_array(pose.quat);
+            let shift = Vec3::from(pose.translation);
+            for (v, k) in src
+                .positions
+                .as_chunks::<3>()
+                .0
+                .iter()
+                .zip(p.mesh.t.iter().flatten())
+            {
+                assert!((q * Vec3::from_slice(v) + shift).distance(p.mesh.v[*k as usize]) < 0.001);
+            }
+        }
+        let mut loaded = analyze_3mf(path, req.material.process_class(), 0.4, None).unwrap();
+        // Re-apply plate-only recommendations using only the reopened geometry.
+        layout::quality_recommendations(&mut loaded, &restored, 0.4);
+        loaded.file.clone_from(&direct.analysis.file);
+        let bundle = generate_process_preset(&req, Some(&loaded), &st.env).unwrap();
+        let cost = compute_cost_breakdown(
+            bundle.cost_estimate.as_ref().unwrap(),
+            req.material,
+            None,
+            &st.prices,
+            &st.calibration,
+            None,
+            &power,
+        );
+        let json = serde_json::json!({"request":req,"power":power,"pairs":pairs,"assembly_order":preview.assembly_order,
+            "original":{"analysis":st.analysis,"bundle":original,"cost":old_cost},"direct":direct,
+            "reloaded":{"analysis":loaded,"bundle":bundle,"cost":cost},"poses":poses});
+        std::fs::write(
+            path.with_extension("analysis.json"),
+            serde_json::to_vec_pretty(&json).unwrap(),
+        )
+        .unwrap();
+        assert_eq!(direct.analysis.triangle_count, loaded.triangle_count);
+        assert_eq!(direct.analysis.bed_contact_by_body_mm2.len(), poses.len());
+        assert!(direct.bundle.effective.wall_loops >= 4);
+        assert_eq!(
+            direct.analysis.bed_contact_by_body_mm2,
+            loaded.bed_contact_by_body_mm2
+        );
+        assert_eq!(direct.bundle.preset, bundle.preset);
+        assert_eq!(direct.cost.total_vnd, cost.total_vnd);
+        assert_ne!(
+            original.effective.part_height_mm,
+            direct.bundle.effective.part_height_mm
+        );
+        let checked = st.checked_preset(&req, Some(target)).unwrap();
+        export_preset_json(&checked.preset, &path.with_extension("json"), false).unwrap();
+        eprintln!(
+            "plate {}: {} closed parts, {} triangles, preset {}, {:.1} g, {:.2} h",
+            index + 1,
+            poses.len(),
+            direct.analysis.triangle_count,
+            direct.bundle.effective.preset_name,
+            direct.cost.filament_g,
+            direct.cost.print_hours
+        );
+    }
+    seen.sort_unstable();
+    assert_eq!(seen, (0..7).collect::<Vec<_>>());
     let target = AnalysisTarget {
         result_id: 42,
-        analysis_id: 1,
+        analysis_id: paths.len() as u64,
+        plate_index: paths.len() - 1,
     };
-    let output = st.geometry.begin_analysis(target).unwrap();
-    let data = analyze_output(&output, &req, true).unwrap();
-    let direct = finish_analysis(&mut st, target, &req, &power, data).unwrap();
-    assert!(direct.arranged && !direct.smooth);
-    assert_eq!(direct.mesh_summary.part_count, 7);
-    assert_eq!(direct.joint_count, 6);
-    assert!(direct.min_wall_mm.unwrap() >= 1.6);
-    let path = dir.join("waist-bridge.3mf");
-    check_destination(Some(&input), &path).unwrap();
-    let parts = output.export_parts(true);
-    let named: Vec<_> = parts.iter().map(|p| (p.name.as_str(), &p.mesh)).collect();
-    write_3mf(&path, &named).unwrap();
-    let mut loaded = analyze_3mf(&path, req.material.process_class(), 0.4, None).unwrap();
-    loaded.file.clone_from(&direct.analysis.file); // Same preset name as the in-memory model.
-    let bundle = generate_process_preset(&req, Some(&loaded), &st.env).unwrap();
-    let cost = compute_cost_breakdown(
-        bundle.cost_estimate.as_ref().unwrap(),
-        req.material,
-        None,
-        &st.prices,
-        &st.calibration,
-        None,
-        &power,
-    );
-    let json = serde_json::json!({ "request":req, "power":power,"pairs":pairs,"assembly_order":preview.assembly_order,
-        "original":{"analysis":st.analysis,"bundle":original,"cost":old_cost},"direct":direct,
-        "reloaded":{"analysis":loaded,"bundle":bundle,"cost":cost} });
-    std::fs::write(
-        dir.join("waist-analysis.json"),
-        serde_json::to_vec_pretty(&json).unwrap(),
-    )
-    .unwrap();
-    assert_eq!(direct.analysis.triangle_count, loaded.triangle_count);
-    assert_eq!(direct.analysis.bed_contact_by_body_mm2.len(), 7);
-    assert_eq!(direct.bundle.preset, bundle.preset);
-    assert_eq!(direct.cost.total_vnd, cost.total_vnd);
-    assert_ne!(
-        original.effective.part_height_mm,
-        direct.bundle.effective.part_height_mm
-    );
     assert_eq!(st.preset_for(&req, None).unwrap().preset, original.preset);
     st.geometry.invalidate(43).unwrap();
     assert!(st.preset_for(&req, Some(target)).is_err());
     assert!(st.geometry.for_export(42).is_err());
+}
+
+fn split_cube_plates() -> (MultiSplitResponseDto, SplitOutput) {
+    let body = cube();
+    let stroke = [2., 14., 26., 38., 50., 58.].map(|x| Vec3::new(x, 0., 30.));
+    let cut = drawn(&body, &[stroke.to_vec()], Vec3::Y, "complete").unwrap();
+    let (_, items) = cut_items(vec![cut]).unwrap();
+    let result = split_multi_ex(&body, &items, false, BED).unwrap();
+    let options = plates::PlateOptions {
+        margins: vec![10., 14.],
+        groups: vec![0, 1],
+    };
+    geometry::prepare_with_options(result, true, true, 42, Some(options)).unwrap()
+}
+
+#[test]
+fn plate_files_match_preview_and_never_clobber_source_or_siblings() {
+    let (preview, output) = split_cube_plates();
+    assert_eq!(preview.plates.len(), 2);
+    let dir = tempfile::tempdir().unwrap();
+    let dest = dir.path().join("demo.3mf");
+    let a = dir.path().join("demo_ban-01.3mf");
+    let b = dir.path().join("demo_ban-02.3mf");
+    let files = plates::destinations(&output, None, &dest, 1, false).unwrap();
+    assert_eq!(files.paths, [a.clone(), b.clone()]);
+    std::fs::write(&b, b"original").unwrap();
+    assert!(plates::destinations(&output, Some(&b), &dest, 0, false).is_err());
+    assert!(plates::save(&output, None, &dest, 0, false, false, &[]).is_err());
+    assert!(!a.exists());
+    let alias = dir.path().join("source.3mf");
+    std::fs::hard_link(&b, &alias).unwrap();
+    assert!(plates::destinations(&output, Some(&alias), &dest, 0, false).is_err());
+    let no_directory = dir.path().join("missing").join("failed.3mf");
+    assert!(plates::save(&output, None, &no_directory, 0, false, false, &[]).is_err());
+    assert!(!no_directory.exists());
+    assert_eq!(std::fs::read(&b).unwrap(), b"original");
+    let paths = plates::save(
+        &output,
+        None,
+        &dest,
+        0,
+        false,
+        true,
+        std::slice::from_ref(&b),
+    )
+    .unwrap();
+    assert_eq!(paths, files.paths);
+    assert!(!dest.exists());
+    for (i, path) in paths.iter().enumerate() {
+        let restored = invora_print_studio::load_parts(path).unwrap();
+        assert_eq!(restored.len(), 1);
+        let mesh = &restored[0].mesh;
+        assert!(mesh.is_watertight());
+        let pose = &preview.plates[i].placements[0];
+        let verts = &preview.preview_parts[pose.part_index].positions;
+        let rot = glam::Quat::from_array(pose.quat);
+        let offset = Vec3::from(pose.translation);
+        for (p, k) in verts.as_chunks::<3>().0.iter().zip(mesh.t.iter().flatten()) {
+            assert!((rot * Vec3::from_slice(p) + offset).distance(mesh.v[*k as usize]) < 0.001);
+        }
+        assert!(mesh.bbox().unwrap().0.z.abs() < 0.001);
+    }
+    let stl = dir.path().join("one.stl");
+    assert_eq!(
+        plates::save(&output, None, &stl, 1, false, false, &[]).unwrap(),
+        [stl]
+    );
+    assert_eq!(
+        plates::destinations(&output, None, &dest, 1, true)
+            .unwrap()
+            .paths,
+        [b]
+    );
+    assert!(plates::destinations(&output, None, &dest, 2, false).is_err());
+}
+
+#[test]
+fn plate_analysis_and_install_reject_stale_wrong_and_oversize_profiles() {
+    let (_, out) = split_cube_plates();
+    let dir = tempfile::tempdir().unwrap();
+    let mut st = AppState {
+        current_file: Some(dir.path().join("demo.3mf")),
+        env: CrealityEnv {
+            installed: true,
+            user_dirs: vec![dir.path().to_owned()],
+            ..Default::default()
+        },
+        ..Default::default()
+    };
+    st.geometry.start_load(1).unwrap();
+    st.geometry.finish_load(1).unwrap();
+    st.geometry.start_split(1, 42).unwrap();
+    st.geometry.publish(1, 42, out).unwrap();
+    let req = PresetRequest {
+        preset_name: Some("My model".into()),
+        ..Default::default()
+    };
+    let power = PowerSettings::default();
+    let mut names = Vec::new();
+    for i in 0..2 {
+        let target = AnalysisTarget {
+            result_id: 42,
+            analysis_id: i as u64 + 1,
+            plate_index: i,
+        };
+        let output = st.geometry.begin_analysis(target).unwrap();
+        let data = layout::analyze_plate(&output, &req, false, i).unwrap();
+        let dto = finish_analysis(&mut st, target, &req, &power, data).unwrap();
+        assert_eq!(
+            (
+                dto.plate_index,
+                dto.mesh_summary.part_count,
+                dto.joint_count
+            ),
+            (i, 1, 1)
+        );
+        assert!(dto
+            .bundle
+            .effective
+            .preset_name
+            .contains(&format!("Ban {:02}", i + 1)));
+        assert!(st
+            .preset_for(
+                &req,
+                Some(AnalysisTarget {
+                    plate_index: 1 - i,
+                    ..target
+                })
+            )
+            .is_err());
+        assert!(
+            st.preset_for(
+                &req,
+                Some(AnalysisTarget {
+                    analysis_id: 1,
+                    plate_index: 0,
+                    ..target
+                })
+            )
+            .is_err()
+                || i == 0
+        );
+        let bundle = st.checked_preset(&req, Some(target)).unwrap();
+        assert!(
+            bundle.effective.wall_loops >= 4,
+            "default 0.4mm nozzle should reinforce a 1.6mm joint"
+        );
+        let custom = PresetRequest {
+            wall_loops_override: Some(3),
+            ..req.clone()
+        };
+        assert_eq!(
+            st.checked_preset(&custom, Some(target))
+                .unwrap()
+                .effective
+                .wall_loops,
+            3
+        );
+        let installed = plates::install_process(&bundle, &st.env, false).unwrap();
+        assert!(installed.written_json_paths[0].is_file());
+        names.push(installed.written_json_paths[0].clone());
+        assert!(plates::install_process(&bundle, &st.env, false)
+            .unwrap_err()
+            .starts_with("PRESET_EXISTS:"));
+        std::fs::remove_file(&installed.written_json_paths[0]).unwrap();
+        assert!(
+            plates::install_process(&bundle, &st.env, false)
+                .unwrap_err()
+                .starts_with("PRESET_EXISTS:"),
+            "orphan sidecar cannot be overwritten"
+        );
+        let wide = PresetRequest {
+            brim_override: invora_print_studio::preset::BrimOverride::OuterOnly,
+            brim_width_mm: Some(24.),
+            ..req.clone()
+        };
+        assert!(st
+            .checked_preset(&wide, Some(target))
+            .unwrap_err()
+            .starts_with("PLATE_FIT:"));
+    }
+    assert_ne!(names[0], names[1]);
+    assert!(st
+        .geometry
+        .begin_analysis(AnalysisTarget {
+            result_id: 42,
+            analysis_id: 3,
+            plate_index: 2
+        })
+        .is_err());
+}
+
+#[test]
+fn plate_adhesion_is_not_masked_by_a_large_neighbor() {
+    let mut body = cube()[0].clone();
+    let mut post = body.clone();
+    for v in &mut post.mesh.v {
+        v.x = 100. + v.x / 12.;
+        v.y /= 12.;
+    }
+    let mut out = split_cube_plates().1;
+    out.plates.truncate(1);
+    out.plates[0].range = 0..2;
+    body.name = "base".into();
+    post.name = "post".into();
+    out.parts = vec![body, post];
+    let req = PresetRequest::default();
+    let data = layout::analyze_plate(&out, &req, false, 0).unwrap();
+    assert_eq!(data.analysis.recommendations.brim_mode, "strong");
+    let mut custom = req.clone();
+    custom.brim_override = invora_print_studio::preset::BrimOverride::NoBrim;
+    let bundle =
+        generate_process_preset(&custom, Some(&data.analysis), &CrealityEnv::default()).unwrap();
+    assert_eq!(bundle.effective.brim_type, "no_brim");
 }

@@ -11,11 +11,15 @@ use serde::{Deserialize, Serialize};
 pub(super) struct AnalysisTarget {
     pub result_id: u64,
     pub analysis_id: u64,
+    #[serde(default)]
+    pub plate_index: usize,
 }
 
 #[derive(Serialize)]
 pub(super) struct SplitAnalysisDto {
     pub result_id: u64,
+    pub plate_index: usize,
+    pub required_margin_mm: f32,
     pub analysis: AnalysisReport,
     pub mesh_summary: MeshSummaryDto,
     pub bundle: GeneratedPresetBundle,
@@ -34,10 +38,11 @@ pub(super) struct AnalyzedOutput {
     pub smooth: bool,
 }
 
-pub(super) fn analyze_output(
+pub(super) fn analyze_plate(
     output: &SplitOutput,
     req: &PresetRequest,
     smooth: bool,
+    plate_index: usize,
 ) -> Result<AnalyzedOutput, String> {
     let nozzle = req
         .nozzle
@@ -45,18 +50,56 @@ pub(super) fn analyze_output(
         .ok()
         .filter(|n| n.is_finite() && *n > 0.)
         .ok_or("Đường kính đầu phun không hợp lệ.")?;
-    let parts = output.export_parts(smooth);
-    let analysis = analyze_parts(
-        &parts,
+    let all = output.export_parts(smooth);
+    let parts = &all[output.plate_range(plate_index)?];
+    let mut analysis = analyze_parts(
+        parts,
         req.material.process_class(),
         nozzle,
         req.archetype_override,
     )?;
+    if !output.plates.is_empty() {
+        quality_recommendations(&mut analysis, parts, nozzle);
+    }
     Ok(AnalyzedOutput {
         analysis,
-        mesh_summary: summarize_parts(&parts),
+        mesh_summary: summarize_parts(parts),
         smooth: smooth && !output.surface,
     })
+}
+
+/// A broad torso must not hide a slender arm's first-layer risk. Use the same
+/// thresholds as the ordinary analyzer, but on each part's own height/contact.
+/// These are recommendations: the preset generator still honors explicit edits.
+pub(super) fn quality_recommendations(
+    a: &mut AnalysisReport,
+    parts: &[invora_print_studio::PartMesh],
+    nozzle: f64,
+) {
+    for (part, &contact) in parts.iter().zip(&a.bed_contact_by_body_mm2) {
+        let Some((lo, hi)) = part.mesh.bbox() else {
+            continue;
+        };
+        let z = f64::from(hi.z - lo.z);
+        let ratio = z / contact.sqrt().max(1.);
+        let (mode, width) = if ratio >= 8. || (contact < 60. && z >= 25.) {
+            ("strong", 8.)
+        } else if ratio >= 2.2 || (contact < 150. && z >= 20.) {
+            ("outer", if z < 120. { 5. } else { 6. })
+        } else {
+            continue;
+        };
+        let rec = &mut a.recommendations;
+        if width >= rec.brim_width_mm {
+            rec.brim_mode = mode.into();
+            rec.brim_width_mm = width;
+        }
+    }
+    // Aim for 1.6 mm of shell at joint roots; a narrow nozzle cannot usefully
+    // add unlimited perimeters. Do not weaken an existing thicker recommendation.
+    let loops = (1.6 / nozzle).ceil().clamp(3., 5.) as u32;
+    let walls = &mut a.thin_features.recommended_wall_loops;
+    *walls = (*walls).max(loops);
 }
 
 impl AppState {
@@ -70,8 +113,22 @@ impl AppState {
             return generate_process_preset(req, self.analysis.as_ref(), &self.env);
         };
         let (analysis, output) = self.geometry.layout_for(target, req)?;
-        let mut bundle = generate_process_preset(req, Some(analysis), &self.env)?;
-        let joints = output.joints;
+        let mut plate_req = req.clone();
+        if output.plates.len() > 1 {
+            let base = req
+                .preset_name
+                .as_deref()
+                .map(str::trim)
+                .filter(|s| !s.is_empty());
+            if let Some(name) = base {
+                plate_req.preset_name = Some(format!("Ban {:02} - {name}", target.plate_index + 1));
+            }
+            plate_req
+                .custom_overrides
+                .retain(|k, _| !matches!(k.trim(), "name" | "print_settings_id"));
+        }
+        let mut bundle = generate_process_preset(&plate_req, Some(analysis), &self.env)?;
+        let joints = output.plate_joints(target.plate_index);
         if output.surface {
             if let (Some(wall), Some(depth), Some(diameter)) =
                 (joints.wall, joints.engagement, joints.diameter)
@@ -83,6 +140,26 @@ impl AppState {
                 };
                 bundle.warnings.push(notice.en.clone());
                 bundle.notices.push(notice);
+            }
+        }
+        Ok(bundle)
+    }
+
+    pub(super) fn checked_preset(
+        &self,
+        req: &PresetRequest,
+        target: Option<AnalysisTarget>,
+    ) -> Result<GeneratedPresetBundle, String> {
+        let bundle = self.preset_for(req, target)?;
+        if !bundle.validation.valid {
+            return Err(bundle.validation.errors.join("; "));
+        }
+        if let Some(target) = target {
+            let output = self.geometry.for_export(target.result_id)?;
+            if let Some(plate) = output.plates.get(target.plate_index) {
+                if super::plates::required_margin(&bundle)? > plate.margin_mm + 0.001 {
+                    return Err("PLATE_FIT: Brim exceeds reserved space".into());
+                }
             }
         }
         Ok(bundle)
@@ -128,24 +205,35 @@ pub(super) fn finish_analysis(
     power: &PowerSettings,
     mut data: AnalyzedOutput,
 ) -> Result<SplitAnalysisDto, String> {
-    if let Some(stem) = st.current_file.as_deref().and_then(|p| p.file_stem()) {
-        data.analysis.file = format!("{}_split.3mf", stem.to_string_lossy());
-    }
+    let stem = st
+        .current_file
+        .as_deref()
+        .and_then(|p| p.file_stem())
+        .and_then(|s| s.to_str())
+        .unwrap_or("model");
+    data.analysis.file = if st.geometry.for_export(target.result_id)?.plates.len() > 1 {
+        format!("{stem}_split_ban-{:02}.3mf", target.plate_index + 1)
+    } else {
+        format!("{stem}_split.3mf")
+    };
     st.geometry.finish_analysis(target, req, &data.analysis)?;
     let bundle = st.preset_for(req, Some(target))?;
     let cost = st.preset_cost(req, power, None, &bundle, Some(target))?;
     let output = st.geometry.for_export(target.result_id)?;
+    let joints = output.plate_joints(target.plate_index);
     Ok(SplitAnalysisDto {
         result_id: target.result_id,
+        plate_index: target.plate_index,
+        required_margin_mm: super::plates::required_margin(&bundle)?,
         analysis: data.analysis,
         mesh_summary: data.mesh_summary,
         bundle,
         cost,
         arranged: output.arranged,
         smooth: data.smooth,
-        joint_count: output.joints.count,
-        min_wall_mm: output.joints.wall,
-        min_engagement_mm: output.joints.engagement,
-        min_peg_diameter_mm: output.joints.diameter,
+        joint_count: joints.count,
+        min_wall_mm: joints.wall,
+        min_engagement_mm: joints.engagement,
+        min_peg_diameter_mm: joints.diameter,
     })
 }

@@ -1,7 +1,8 @@
+use super::plates::{self, PlateOptions, PrintPlate};
 use super::{
-    arrange_surface_parts, build_multi_preview_parts, split_report_to_dto, AnalysisReport,
-    AnalysisTarget, ContourCut, CutSpec, CutSpecDto, MultiCutItem, MultiSplitResponseDto,
-    MultiSplitResult, PartMesh, PresetRequest, PreviewPartDto, SplitReport, SurfaceSeam, Vec3,
+    build_multi_preview_parts, split_report_to_dto, AnalysisReport, AnalysisTarget, ContourCut,
+    CutSpec, CutSpecDto, MultiCutItem, MultiSplitResponseDto, MultiSplitResult, PartMesh,
+    PresetRequest, PreviewPartDto, SplitReport, SurfaceSeam, Vec3,
 };
 use serde::Serialize;
 use std::{borrow::Cow, path::Path, sync::Arc};
@@ -18,8 +19,11 @@ pub(super) struct JointSummary {
 
 impl JointSummary {
     pub fn from_reports(reports: &[SplitReport]) -> Self {
+        Self::for_reports(reports.iter())
+    }
+    pub fn for_reports<'a>(reports: impl Iterator<Item = &'a SplitReport>) -> Self {
         let mut summary = Self::default();
-        for r in reports.iter().filter(|r| !r.joints.is_empty()) {
+        for r in reports.filter(|r| !r.joints.is_empty()) {
             summary.count += r.joints.len();
             summary.wall = Some(
                 summary
@@ -47,6 +51,7 @@ impl JointSummary {
 }
 
 pub(super) struct SplitOutput {
+    pub plates: Vec<PrintPlate>,
     pub arranged: bool,
     pub joints: JointSummary,
     pub parts: Vec<PartMesh>,
@@ -63,6 +68,7 @@ pub(super) struct GeometryState {
     model_id: u64,
     output: Option<Arc<SplitOutput>>,
     analysis_id: u64,
+    plate_index: usize,
     layout: Option<(PresetRequest, AnalysisReport)>,
 }
 
@@ -130,6 +136,8 @@ impl GeometryState {
             return Err(STALE.into());
         }
         let parts = Arc::clone(self.for_export(target.result_id)?);
+        parts.plate_range(target.plate_index)?;
+        self.plate_index = target.plate_index;
         self.analysis_id = target.analysis_id;
         self.layout = None;
         Ok(parts)
@@ -142,7 +150,7 @@ impl GeometryState {
         analysis: &AnalysisReport,
     ) -> Result<(), String> {
         self.for_export(target.result_id)?;
-        if self.analysis_id != target.analysis_id {
+        if self.analysis_id != target.analysis_id || self.plate_index != target.plate_index {
             return Err(STALE.into());
         }
         self.layout = Some((req.clone(), analysis.clone()));
@@ -157,6 +165,8 @@ impl GeometryState {
         let output = self.for_export(target.result_id)?;
         let (basis, analysis) = self.layout.as_ref().ok_or(STALE)?;
         if self.analysis_id != target.analysis_id
+            || self.plate_index != target.plate_index
+            || req.printer != basis.printer
             || req.nozzle != basis.nozzle
             || req.material != basis.material
             || req.archetype_override != basis.archetype_override
@@ -195,7 +205,10 @@ pub(super) fn check_destination(source: Option<&Path>, dest: &Path) -> Result<()
     if dest.try_exists().map_err(|e| e.to_string())? {
         let src = source.canonicalize().map_err(|e| e.to_string())?;
         let dst = dest.canonicalize().map_err(|e| e.to_string())?;
-        if src == dst || src.as_os_str().eq_ignore_ascii_case(dst.as_os_str()) {
+        if src == dst
+            || src.as_os_str().eq_ignore_ascii_case(dst.as_os_str())
+            || same_file::is_same_file(&src, &dst).map_err(|e| e.to_string())?
+        {
             return Err("Hãy chọn tên khác, không ghi đè lên mô hình gốc.".into());
         }
     }
@@ -290,11 +303,22 @@ pub(super) fn cut_items(mut cuts: Vec<CutSpecDto>) -> Result<(bool, Vec<MultiCut
 
 pub(super) const BED: [f32; 3] = [260., 260., 255.];
 
+#[cfg(test)]
 pub(super) fn prepare_multi(
+    result: MultiSplitResult,
+    surface: bool,
+    arrange_plate: bool,
+    result_id: u64,
+) -> Result<(MultiSplitResponseDto, SplitOutput), String> {
+    prepare_with_options(result, surface, arrange_plate, result_id, None)
+}
+
+pub(super) fn prepare_with_options(
     mut result: MultiSplitResult,
     surface: bool,
     arrange_plate: bool,
     result_id: u64,
+    options: Option<PlateOptions>,
 ) -> Result<(MultiSplitResponseDto, SplitOutput), String> {
     // Legacy cuts can return every original object with only a warning.
     // Never publish those unchanged objects as a successful split.
@@ -343,10 +367,13 @@ pub(super) fn prepare_multi(
     }
     // The inspector and viewport use the source frame, including for arranged exports.
     let preview_parts = build_multi_preview_parts(&result.parts, surface);
-    if surface && arrange_plate {
-        arrange_surface_parts(&mut result, BED)?;
-    }
+    let (metadata, plates) = if surface && arrange_plate {
+        plates::arrange(&mut result, options.unwrap_or_default())?
+    } else {
+        (vec![], vec![])
+    };
     let dto = MultiSplitResponseDto {
+        plates: metadata,
         result_id,
         assembly_order: result.assembly_order,
         part_count: result.parts.len(),
@@ -359,6 +386,7 @@ pub(super) fn prepare_multi(
     Ok((
         dto,
         SplitOutput {
+            plates,
             arranged: arrange_plate,
             joints: JointSummary::from_reports(&result.reports),
             parts,
