@@ -37,7 +37,18 @@ test('analysis for another plate cannot refresh the preset even with the same sp
   const first = {result_id:8,plate_index:0,smooth:false,req};
   const second = {...first,plate_index:1};
   assert.equal(matchesBasis(first,second),false);
+  assert.equal(matchesBasis(first,{...first,req:{...req,printer:'Other printer'}}),false);
   assert.equal(await readLayout(createSplitSession(),first,async()=>second),null);
+});
+
+test('preset view ignores assembly isolation and hidden IDs on another plate', async () => {
+  const { reviewVisibility } = await import('../src/lib/plateLayout.ts');
+  const isolated={isolatedPart:1,hiddenPartIds:[0],selectedPartId:1};
+  const all={isolatedPart:null,hiddenPartIds:[],selectedPartId:null};
+  assert.deepEqual(reviewVisibility(false,plate(0),isolated),all);
+  assert.deepEqual(reviewVisibility(true,plate(0),isolated),all);
+  assert.deepEqual(reviewVisibility(true,plate(1),isolated),isolated);
+  assert.deepEqual(reviewVisibility(true,undefined,isolated),isolated);
 });
 
 test('show all destinations before saving, require explicit consent for collisions', async () => {

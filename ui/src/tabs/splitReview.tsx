@@ -72,7 +72,7 @@ export function SplitReview(p: SplitTabProps & { result: MultiSplitResponseDto }
                 <Box style={{ color: color_hex ?? undefined }} /><span>{name}
                   {pose && <small className={`si-reason${pose.caution ? ' si-warning' : ''}`}>
                     {t.reasons[pose.reason]} · {Math.round(pose.score)}/100
-                    {pose.caution && <><br />{lang === 'vi' ? 'Kiểm tra độ vững' : 'Check stability'}</>}
+                    {pose.caution && <><br />{lang === 'vi' ? 'Kiểm tra khớp, độ bám và support' : 'Check joints, adhesion and supports'}</>}
                     <br />{t.contact} {splitNumber(pose.contact_mm2,lang,1)} mm² · {t.overhang} {splitNumber(pose.overhang_mm2,lang,1)} mm²
                   </small>}
                 </span>

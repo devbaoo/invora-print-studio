@@ -3,7 +3,7 @@ import { createUpdater } from './lib/updater';
 import { PrintBasis } from './components/PrintBasis';
 import { useLayoutProfile } from './lib/useLayoutProfile';
 import { ask } from '@tauri-apps/plugin-dialog';
-import { needsRepack, plateMembers, plateOptions, promptDestinations, rememberPlate, requiredMargin, resetWideBrims, writePreset, type PlateProfile } from './lib/plateLayout';
+import { needsRepack, plateMembers, plateOptions, promptDestinations, rememberPlate, requiredMargin, resetWideBrims, reviewVisibility, writePreset, type PlateProfile } from './lib/plateLayout';
 import { splitCopy } from './lib/splitCopy';
 import { CanvasTools, ShortcutSearch } from "./components/StudioChrome";
 import { strokeIntent, strokeGeometry, createSplitSession, canExport, cutMode, inspectPair, toggleHidden, sourceStroke, withSourceStroke, leavesDraft, openInitialDocument } from "./lib/splitSession";
@@ -40,6 +40,7 @@ import {
   loadModel,
   pickModelFile,
   pickSavePath,
+  plateErrorMessage,
   revealPath,
   runSlicer,
   savePrices,
@@ -193,6 +194,8 @@ export function App() {
   const plateLabel = plate ? pt.plate(plateIndex+1,plates.length) : undefined;
   const layoutActive = profile.active && profile.input?.result_id === splitResult?.result_id;
   const printPlate = (reviewing && bedView) || (profileTab && layoutActive) ? plate : undefined;
+  const visibility = reviewVisibility(reviewing,printPlate,{selectedPartId,isolatedPart,hiddenPartIds});
+  const profileError = profile.error && plateErrorMessage(profile.error,lang);
   // Snapshot by original part index so packing can reorder plates or split an edited group.
   const members = plate && profile.input ? rememberPlate(savedMembers,plate,{
     req:profile.input.req, power:profile.input.power,
@@ -499,7 +502,7 @@ export function App() {
         pushToast(res.ok ? 'ok' : 'err',res.ok && lang === 'en' && plate && data ? success : res.message);
       }
     } catch (err) {
-      if (current()) pushToast('err', String(err).startsWith('PLATE_FIT:') ? pt.clearance : String(err));
+      if (current()) pushToast('err',plateErrorMessage(err,lang));
     } finally { setBusyAction(false); }
   };
 
@@ -765,7 +768,7 @@ export function App() {
           ? `Saved ${res.paths.length} file${res.paths.length === 1 ? '' : 's'}: ${res.paths[0]}` : res.message;
         pushToast(res.ok ? 'ok' : 'err', message);
       } catch (err) {
-        if (current()) pushToast('err', String(err));
+        if (current()) pushToast('err',plateErrorMessage(err,lang));
       } finally { setBusyAction(false); }
     },
     [model, pushToast, exportSmooth, resultIsSurface, splitResult, exportReady, t, session, unsafe, pt.clearance, busyAction, writes, plateIndex, lang],
@@ -977,12 +980,10 @@ export function App() {
           resultIsSurface={resultIsSurface}
           reports={splitResult?.reports}
           hiddenCutIds={hiddenCutIds}
-          hiddenPartIds={reviewing ? hiddenPartIds : undefined}
+          {...visibility}
           selectedPointIndex={selectedPointIndex}
           onSelectPoint={setSelectedPointIndex}
-          selectedPartId={reviewing ? selectedPartId : null}
           onSelectPart={selectPart}
-          isolatedPart={reviewing ? isolatedPart : null}
           onIsolatePart={id => { setJointFocusReq(null); setIsolatedPart(id); }}
           showJoints={reviewing && !printPlate && showJoints}
           jointFocusReq={reviewing ? jointFocusReq : null}
@@ -1097,7 +1098,7 @@ export function App() {
         ) : <aside className={`studio-inspector${splitActive ? ' inspector-split' : ''}`}>
           <div className={splitActive ? 'flex flex-1 flex-col min-h-0' : 'flex-1 overflow-y-auto studio-scroll p-4'}>
             {model && profileTab && splitResult && exportReady && <PrintBasis lang={lang} active={layoutActive}
-              plateLabel={plateLabel} data={layout} busy={profile.busy} error={profile.error} onRetry={() => profile.update({})} onSelect={selectBasis}/>}
+              plateLabel={plateLabel} data={layout} busy={profile.busy} error={profileError} onRetry={() => profile.update({})} onSelect={selectBasis}/>}
             {profileTab && layoutActive && unsafe && <p role="alert" className="mb-3 text-sm" style={{color:'var(--studio-warn)'}}>
               {pt.clearance} <button className="underline" onClick={() => { setShowSplitView(true); navigate('split'); }}>{pt.bed}</button>
             </p>}
@@ -1190,7 +1191,7 @@ export function App() {
                   index:plateIndex,bed:bedView,unsafe,req:profile.input.req,
                   installed:!!env?.creality.installed,ready:!busyAction && !!profile.data?.bundle.validation.valid,
                   material:env?.catalog.find(c => c.material === profile.input?.req.material)?.name,
-                  data:profile.data,error:profile.error,onChoose:choosePlate,
+                  data:profile.data,error:profileError,onChoose:choosePlate,
                   onOptimize:() => void runPreview(false),
                   onWrite:() => void handlePreset(!!env?.creality.installed,false,true),
                 } : undefined}

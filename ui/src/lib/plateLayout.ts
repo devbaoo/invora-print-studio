@@ -9,6 +9,15 @@ export function plateMatrix(p:Placement) {
     .setPosition(new Vector3(...p.translation)).premultiply(bed);
 }
 
+type ReviewVisibility = {isolatedPart:number|null; hiddenPartIds:number[]; selectedPartId:number|null};
+const showEntirePlate:ReviewVisibility = {isolatedPart:null,hiddenPartIds:[],selectedPartId:null};
+export function reviewVisibility(reviewing:boolean, plate:PrintPlate|undefined, selection:ReviewVisibility) {
+  // Preset views always show every member, regardless of what was isolated in assembly review.
+  if (!reviewing || (plate && selection.isolatedPart !== null &&
+    !plate.placements.some(p => p.part_index === selection.isolatedPart))) return showEntirePlate;
+  return selection;
+}
+
 export type PlateProfile = { req:PresetRequest; power:PowerSettings; margin:number };
 export function requiredMargin(req:PresetRequest, effective?:Pick<EffectiveSummary,'brim_type'|'brim_width_mm'>,
   preset?:Record<string,unknown>) {

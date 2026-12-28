@@ -248,6 +248,17 @@ test('plate fit failures identify the affected part and give the operator a next
   const { SplitError } = await vite.ssrLoadModule('/src/lib/api.ts');
   assert.match(SplitError.from('PLATE_FIT:Head','vi').message,/Head.*tách nhỏ/i);
   assert.match(SplitError.from('PLATE_FIT:Head','en').message,/Head.*split/i);
+  for (const reason of ['no stable pose fits; split smaller or adjust orientation','placement outside reserved space']) {
+    const message=SplitError.from(`PLATE_FIT: model: Head: ${reason}`,'vi').message;
+    assert.match(message,/model: Head.*tách nhỏ/i);
+    assert.ok(!message.includes(reason));
+  }
+  for (const reason of ['Invalid parts, bed, margins or preset groups','Invalid allowances or preset groups',
+    'Invalid joint ownership','Invalid brim width','Brim exceeds reserved space']) {
+    const message=SplitError.from(`PLATE_FIT: ${reason}`,'vi').message;
+    assert.doesNotMatch(message,/PLATE_FIT|Invalid|exceeds|tách nhỏ/);
+    assert.ok(message.length > 10);
+  }
 });
 
 test('native IPC uses the same plate for analysis, process write and export and rejects stale plates', async () => {
@@ -288,7 +299,8 @@ test('failed packing with a custom wide brim offers recovery without editing cut
 test('review lists every completed file and marks one-piece orientation cautions',()=>{
   const html=render({lang:'en',showSplit:true,result:arranged,plateUI,exportedPaths:['model_ban-01.3mf','model_ban-02.3mf']});
   assert.match(text(html),/model_ban-01.3mf.*model_ban-02.3mf/);
-  assert.match(text(html),/Check stability/);
+  assert.match(text(html),/Check joints, adhesion and supports/);
+  assert.match(text(render({lang:'vi',showSplit:true,result:arranged,plateUI})),/Kiểm tra khớp, độ bám và support/);
 });
 
 test('one click in bed preview writes only the selected process; 3MF never invokes the preset action', async () => {

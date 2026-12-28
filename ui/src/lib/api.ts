@@ -252,6 +252,25 @@ const seamErrors = {
   },
 };
 
+const plateErrorsVi:Record<string,string> = {
+  'Invalid parts, bed, margins or preset groups': 'Kiểm tra lại các phần, kích thước bàn, lề và nhóm preset.',
+  'Invalid allowances or preset groups': 'Kiểm tra lại khoảng hở và nhóm preset.',
+  'Invalid joint ownership': 'Không xác định được phần chứa chốt và lỗ. Hãy kiểm tra lại đường cắt.',
+  'Invalid brim width': 'Độ rộng brim không hợp lệ. Hãy chỉnh lại preset.',
+  'Brim exceeds reserved space': 'Brim vượt lề bàn. Hãy tối ưu lại trước khi xuất hoặc cài preset.',
+};
+
+export function plateErrorMessage(error:unknown, lang:Lang) {
+  const raw = error instanceof Error ? error.message : String(error);
+  if (!raw.startsWith('PLATE_FIT:')) return raw;
+  const detail = raw.slice('PLATE_FIT:'.length).trim();
+  if (Object.hasOwn(plateErrorsVi,detail)) return lang === 'vi' ? plateErrorsVi[detail] : detail;
+  const name = detail.replace(/: (no stable pose fits; split smaller or adjust orientation|placement outside reserved space)$/, '');
+  return lang === 'vi'
+    ? `${name} — Không thể xếp an toàn. Hãy tách nhỏ, chỉnh hướng hoặc giảm brim.`
+    : `${name} — No safe placement. Split the part, change its orientation or reduce brim width.`;
+}
+
 export class SplitError extends Error {
   code: string;
   cutIds: number[];
@@ -265,12 +284,7 @@ export class SplitError extends Error {
 
   static from(error: unknown, lang: Lang): SplitError {
     const raw = error instanceof Error ? error.message : String(error);
-    if (raw.startsWith('PLATE_FIT:')) {
-      const detail = raw.slice('PLATE_FIT:'.length).trim();
-      return new SplitError(lang === 'vi'
-        ? `${detail} — Không đủ khoảng trống an toàn. Hãy tách nhỏ, chỉnh hướng hoặc giảm brim.`
-        : `${detail} — No safe placement. Split the part, change its orientation or reduce brim width.`, 'plate', []);
-    }
+    if (raw.startsWith('PLATE_FIT:')) return new SplitError(plateErrorMessage(raw,lang),'plate',[]);
     if (raw.startsWith('No cut succeeded')) return new SplitError(lang === 'vi'
       ? 'Chưa tách được phần nào. Vẽ ngang vùng dày hơn để có chỗ đặt khớp.'
       : 'No parts were split. Draw across a thicker area to fit the joint.', 'split', []);

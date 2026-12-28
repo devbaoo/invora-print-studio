@@ -90,7 +90,7 @@ test('only the current split analysis can replace the displayed profile', async 
 });
 
 test('split preset changes invalidate cached geometry only when required', () => {
-  const basis={result_id:7,smooth:false,req:{material:'Pla',nozzle:'0.4',archetype_override:null,layer_height:'Auto'}};
+  const basis={result_id:7,smooth:false,req:{printer:'SPARKX i7',material:'Pla',nozzle:'0.4',archetype_override:null,layer_height:'Auto'}};
   assert.equal(matchesBasis(basis,{...basis,req:{...basis.req,layer_height:'Lh008'}}),true);
   for (const change of [{smooth:true},{result_id:9},{req:{...basis.req,material:'Petg'}},{req:{...basis.req,nozzle:'0.6'}},{req:{...basis.req,archetype_override:'figure'}}]) {
     assert.equal(matchesBasis(basis,{...basis,...change}),false);
