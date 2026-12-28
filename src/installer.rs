@@ -234,13 +234,18 @@ fn sanitize_windows_filename(name: &str) -> String {
         .collect()
 }
 
-fn install_into_subfolder(
+struct PresetFiles {
+    paths: Vec<(PathBuf, PathBuf)>,
+    json: String,
+    info: String,
+}
+
+fn plan_install(
     preset: &Map<String, Value>,
     env: &CrealityEnv,
     subfolder: &str,
     default_base_id: &str,
-    overwrite: bool,
-) -> Result<InstallReport, String> {
+) -> Result<PresetFiles, String> {
     if !env.installed || env.user_dirs.is_empty() {
         return Err(
             "Creality Print 7.3 user directory was not found under %APPDATA%\\Creality\\Creality Print\\."
@@ -271,40 +276,83 @@ fn install_into_subfolder(
         planned.push((json_path, info_path));
     }
 
-    if !overwrite {
-        let existing: Vec<String> = planned
-            .iter()
-            .flat_map(|(jp, info)| [jp, info])
-            .filter(|path| path.exists())
-            .map(|path| path.display().to_string())
-            .collect();
-        if !existing.is_empty() {
-            return Err(format!(
-                "Preset file already exists ({}). Enable overwrite or choose a different preset name.",
-                existing.join(", ")
-            ));
+    Ok(PresetFiles {
+        paths: planned,
+        json: json_text,
+        info: info_text,
+    })
+}
+
+/// Preflight every user directory and the optional companion as one operation.
+/// `None` is reserved for legacy API callers that explicitly allow all overwrites.
+fn write_planned(
+    files: Vec<PresetFiles>,
+    approved: Option<&[PathBuf]>,
+) -> Result<InstallReport, String> {
+    let mut existing = vec![];
+    for group in &files {
+        for path in group.paths.iter().flat_map(|(json, info)| [json, info]) {
+            if path
+                .try_exists()
+                .map_err(|e| format!("{}: {e}", path.display()))?
+            {
+                if !path.is_file() || path.is_symlink() {
+                    return Err(format!("Not a regular file: {}", path.display()));
+                }
+                existing.push(path);
+            }
         }
     }
-
+    if approved.is_some_and(|paths| existing.iter().any(|path| !paths.contains(path))) {
+        return Err(format!(
+            "PRESET_EXISTS:{}",
+            serde_json::to_string(&existing).map_err(|e| e.to_string())?
+        ));
+    }
     let mut report = InstallReport {
-        written_json_paths: Vec::new(),
-        written_info_paths: Vec::new(),
+        written_json_paths: vec![],
+        written_info_paths: vec![],
     };
-
-    for (json_path, info_path) in planned {
-        if let Some(parent) = json_path.parent() {
-            fs::create_dir_all(parent)
-                .map_err(|e| format!("Failed to create directory {}: {e}", parent.display()))?;
+    for group in files {
+        for (json, info) in group.paths {
+            for (path, text) in [(&json, &group.json), (&info, &group.info)] {
+                if let Some(parent) = path.parent() {
+                    fs::create_dir_all(parent).map_err(|e| format!("{}: {e}", parent.display()))?;
+                }
+                let replace = approved.is_none_or(|paths| paths.contains(path));
+                write_text(path, text, replace)?;
+            }
+            report.written_json_paths.push(json);
+            report.written_info_paths.push(info);
         }
-        fs::write(&json_path, json_text.as_bytes())
-            .map_err(|e| format!("Failed to write {}: {e}", json_path.display()))?;
-        fs::write(&info_path, info_text.as_bytes())
-            .map_err(|e| format!("Failed to write {}: {e}", info_path.display()))?;
-        report.written_json_paths.push(json_path);
-        report.written_info_paths.push(info_path);
     }
-
     Ok(report)
+}
+
+fn write_text(path: &Path, text: &str, overwrite: bool) -> Result<(), String> {
+    use std::io::Write;
+    fs::OpenOptions::new()
+        .write(true)
+        .create(true)
+        .truncate(true)
+        .create_new(!overwrite)
+        .open(path)
+        .and_then(|mut f| f.write_all(text.as_bytes()))
+        .map_err(|e| format!("Failed to write {}: {e}", path.display()))
+}
+
+/// Only replace the exact paths the user saw in the confirmation prompt.
+pub fn install_confirmed(
+    process: &Map<String, Value>,
+    filament: Option<&Map<String, Value>>,
+    env: &CrealityEnv,
+    approved: &[PathBuf],
+) -> Result<InstallReport, String> {
+    let mut files = vec![plan_install(process, env, "process", "GP004")?];
+    if let Some(filament) = filament {
+        files.push(plan_install(filament, env, "filament", "GFSA04")?);
+    }
+    write_planned(files, Some(approved))
 }
 
 /// Install a validated Process preset (`.json` + `.info`) into all detected Creality Print 7.3 user `process\` folders.
@@ -313,7 +361,10 @@ pub fn install_process_preset(
     env: &CrealityEnv,
     overwrite: bool,
 ) -> Result<InstallReport, String> {
-    install_into_subfolder(preset, env, "process", "GP004", overwrite)
+    write_planned(
+        vec![plan_install(preset, env, "process", "GP004")?],
+        (!overwrite).then_some(&[]),
+    )
 }
 
 /// Install a Companion Easy-Peel Filament preset (`.json` + `.info`) into all detected Creality Print 7.3 user `filament\` folders.
@@ -322,7 +373,10 @@ pub fn install_filament_preset(
     env: &CrealityEnv,
     overwrite: bool,
 ) -> Result<InstallReport, String> {
-    install_into_subfolder(preset, env, "filament", "GFSA04", overwrite)
+    write_planned(
+        vec![plan_install(preset, env, "filament", "GFSA04")?],
+        (!overwrite).then_some(&[]),
+    )
 }
 
 /// Export a standalone `.json` preset file to a chosen destination path.
@@ -344,8 +398,7 @@ pub fn export_preset_json(
                 .map_err(|e| format!("Failed to create directory {}: {e}", parent.display()))?;
         }
     }
-    fs::write(dest_path, json_text.as_bytes())
-        .map_err(|e| format!("Failed to write {}: {e}", dest_path.display()))?;
+    write_text(dest_path, &json_text, overwrite)?;
     Ok(dest_path.to_path_buf())
 }
 

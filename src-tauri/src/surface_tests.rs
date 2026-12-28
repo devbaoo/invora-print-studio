@@ -835,15 +835,15 @@ fn plate_analysis_and_install_reject_stale_wrong_and_oversize_profiles() {
                 .wall_loops,
             3
         );
-        let installed = plates::install_process(&bundle, &st.env, false).unwrap();
+        let installed = install_confirmed(&bundle.preset, None, &st.env, &[]).unwrap();
         assert!(installed.written_json_paths[0].is_file());
         names.push(installed.written_json_paths[0].clone());
-        assert!(plates::install_process(&bundle, &st.env, false)
+        assert!(install_confirmed(&bundle.preset, None, &st.env, &[])
             .unwrap_err()
             .starts_with("PRESET_EXISTS:"));
         std::fs::remove_file(&installed.written_json_paths[0]).unwrap();
         assert!(
-            plates::install_process(&bundle, &st.env, false)
+            install_confirmed(&bundle.preset, None, &st.env, &[])
                 .unwrap_err()
                 .starts_with("PRESET_EXISTS:"),
             "orphan sidecar cannot be overwritten"
@@ -891,4 +891,102 @@ fn plate_adhesion_is_not_masked_by_a_large_neighbor() {
     let bundle =
         generate_process_preset(&custom, Some(&data.analysis), &CrealityEnv::default()).unwrap();
     assert_eq!(bundle.effective.brim_type, "no_brim");
+}
+
+#[test]
+fn installation_confirms_the_exact_companion_and_process_paths_before_writing() {
+    use invora_print_studio::installer::install_confirmed;
+    let dir = tempfile::tempdir().unwrap();
+    let env = CrealityEnv {
+        installed: true,
+        user_dirs: vec![dir.path().to_owned()],
+        ..Default::default()
+    };
+    let process = serde_json::json!({"name":"B"});
+    let companion = serde_json::json!({"name":"PLA"});
+    let a = process.as_object().unwrap();
+    let b = companion.as_object().unwrap();
+    std::fs::create_dir(dir.path().join("filament")).unwrap();
+    let existing = dir.path().join("filament/PLA.json");
+    let late = existing.with_extension("info");
+    std::fs::write(&existing, b"custom").unwrap();
+    let err = install_confirmed(a, Some(b), &env, &[]).unwrap_err();
+    let approved: Vec<PathBuf> =
+        serde_json::from_str(err.strip_prefix("PRESET_EXISTS:").unwrap()).unwrap();
+    assert_eq!(approved, [existing.clone()]);
+    assert!(!dir.path().join("process/B.json").exists());
+    std::fs::write(&late, b"other").unwrap();
+    assert!(install_confirmed(a, Some(b), &env, &approved).is_err());
+    assert!(!dir.path().join("process/B.json").exists());
+    assert_eq!(std::fs::read(&existing).unwrap(), b"custom");
+    assert_eq!(std::fs::read(&late).unwrap(), b"other");
+    assert_eq!(
+        install_confirmed(a, Some(b), &env, &[existing, late])
+            .unwrap()
+            .written_json_paths
+            .len(),
+        2
+    );
+}
+
+#[test]
+fn plate_preset_uses_compatible_stock_layers_and_rejects_unreserved_towers() {
+    use invora_print_studio::LayerHeightChoice;
+    let mut st = AppState {
+        env: CrealityEnv::default(),
+        ..Default::default()
+    };
+    st.geometry.start_load(1).unwrap();
+    st.geometry.finish_load(1).unwrap();
+    st.geometry.start_split(1, 42).unwrap();
+    st.geometry.publish(1, 42, split_cube_plates().1).unwrap();
+    for (i, (nozzle, layer)) in [("0.2", "0.10"), ("0.6", "0.30"), ("0.8", "0.40")]
+        .into_iter()
+        .enumerate()
+    {
+        let target = AnalysisTarget {
+            result_id: 42,
+            analysis_id: i as u64 + 1,
+            plate_index: 0,
+        };
+        let out = st.geometry.begin_analysis(target).unwrap();
+        let mut req = PresetRequest {
+            nozzle: nozzle.into(),
+            ..Default::default()
+        };
+        let data = layout::analyze_plate(&out, &req, false, 0).unwrap();
+        let dto = finish_analysis(&mut st, target, &req, &PowerSettings::default(), data).unwrap();
+        assert_eq!(dto.bundle.effective.layer_height_mm, layer);
+        assert!(dto.bundle.validation.valid);
+        assert!(plates::check_parent(&dto.bundle, &st.env).is_err());
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir
+            .path()
+            .join(format!("{}.json", dto.bundle.effective.inherits));
+        let env = CrealityEnv {
+            system_process_dir: Some(dir.path().to_owned()),
+            ..Default::default()
+        };
+        std::fs::write(
+            &path,
+            serde_json::json!({"name":dto.bundle.effective.inherits,"layer_height":layer})
+                .to_string(),
+        )
+        .unwrap();
+        plates::check_parent(&dto.bundle, &env).unwrap();
+        req.custom_overrides
+            .insert("enable_prime_tower".into(), "1".into());
+        assert!(st
+            .preset_for(&req, Some(target))
+            .unwrap_err()
+            .contains("Purge tower"));
+        if nozzle == "0.2" {
+            req.custom_overrides.clear();
+            req.layer_height = LayerHeightChoice::Lh024;
+            assert!(st
+                .preset_for(&req, Some(target))
+                .unwrap_err()
+                .contains("Invalid layer"));
+        }
+    }
 }

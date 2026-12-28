@@ -4,9 +4,8 @@ use super::{
     GeneratedPresetBundle, Mesh, MultiSplitResult, PartMesh, SplitOutput, BED,
 };
 use invora_print_studio::{
-    install_process_preset,
     print_layout::{plan, Placement},
-    write_3mf, write_3mf_colored, write_stl_binary, InstallReport,
+    write_3mf, write_3mf_colored, write_stl_binary,
 };
 use serde::{Deserialize, Serialize};
 use std::{
@@ -166,12 +165,37 @@ pub(super) fn preset_error(e: String) -> String {
     }
 }
 
-pub(super) fn install_process(
+/// A schema-valid preset can still name a non-existent parent on this machine.
+pub(super) fn check_parent(
     bundle: &GeneratedPresetBundle,
     env: &CrealityEnv,
-    overwrite: bool,
-) -> Result<InstallReport, String> {
-    install_process_preset(&bundle.preset, env, overwrite).map_err(preset_error)
+) -> Result<(), String> {
+    let missing = "PLATE_FIT: Missing Creality base preset";
+    let parent = &bundle.effective.inherits;
+    if parent.contains(['/', '\\', ':'])
+        || bundle.preset.get("inherits").and_then(|v| v.as_str()) != Some(parent.as_str())
+    {
+        return Err(missing.into());
+    }
+    let path = env
+        .system_process_dir
+        .as_ref()
+        .ok_or(missing)?
+        .join(format!("{parent}.json"));
+    let text = std::fs::read_to_string(path).map_err(|_| missing)?;
+    let base: serde_json::Value =
+        serde_json::from_str(text.trim_start_matches('\u{feff}')).map_err(|_| missing)?;
+    let layer = base["layer_height"]
+        .as_str()
+        .and_then(|s| s.parse::<f64>().ok())
+        .or_else(|| base["layer_height"].as_f64());
+    if base["name"].as_str() != Some(parent.as_str())
+        || layer.is_none()
+        || layer != bundle.effective.layer_height_mm.parse::<f64>().ok()
+    {
+        return Err(missing.into());
+    }
+    Ok(())
 }
 
 #[derive(Serialize)]

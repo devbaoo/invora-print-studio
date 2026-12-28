@@ -5,7 +5,7 @@ use invora_print_studio::{
     ColorPaletteItem, ColorSplitParams, ColorSplitPart, ContourCut, LoadedModelColors,
     MultiCutItem, SmallPatchPolicy, export_next_to_3mf, export_preset_json, filament_catalog,
     find_solidcraft, generate_companion_filament_preset, generate_process_preset,
-    install_filament_preset, parse_3mf_slicer_metadata,
+    installer::install_confirmed, parse_3mf_slicer_metadata,
     reveal_in_explorer, slice_with_cli, split_parts, suggest_cuts, AnalysisReport,
     CalibrationStore, CostBreakdown, CostEstimate, CrealityEnv, CutSpec, GeneratedPresetBundle,
     JointKind, Material, Mesh, MultiSplitPart, PartMesh, PowerSettings, PresetRequest, PriceStore, SlicerBinary, SlicerMetrics, SplitMode,
@@ -923,6 +923,7 @@ fn install_preset_cmd(
     req: PresetRequest,
     include_filament: bool,
     overwrite: bool,
+    confirmed_paths: Option<Vec<PathBuf>>,
     state: State<'_, Mutex<AppState>>,
 ) -> Result<ActionOutcomeDto, String> {
     let st = state.lock().map_err(|_| "State lock poisoned")?;
@@ -930,25 +931,29 @@ fn install_preset_cmd(
         return Err("Không tìm thấy Creality Print 7.3 trên máy này.".to_string());
     }
     let bundle = st.checked_preset(&req, target)?;
-    if include_filament && target.is_some_and(|t| st.geometry.for_export(t.result_id).is_ok_and(|out| !out.plates.is_empty())) {
-        return Err("Chỉ cài preset quy trình cho bàn in đã chọn.".into());
+    if let Some(t) = target {
+        if !st.geometry.for_export(t.result_id)?.plates.is_empty() {
+            if include_filament {
+                return Err("Chỉ cài preset quy trình cho bàn in đã chọn.".into());
+            }
+            plates::check_parent(&bundle, &st.env)?;
+        }
     }
-    let proc_rep = plates::install_process(&bundle, &st.env, overwrite)?;
-    let mut paths: Vec<String> = proc_rep
+    let filament = include_filament.then(|| {
+        generate_companion_filament_preset(req.material, &req.printer, &req.nozzle, &st.env)
+    });
+    let approved = confirmed_paths.filter(|_| overwrite).unwrap_or_default();
+    let report = install_confirmed(
+        &bundle.preset,
+        filament.as_ref().map(|f| &f.preset),
+        &st.env,
+        &approved,
+    )?;
+    let paths: Vec<String> = report
         .written_json_paths
         .iter()
-        .map(|p| p.to_string_lossy().to_string())
+        .map(|p| p.to_string_lossy().into_owned())
         .collect();
-    if include_filament {
-        let fil = generate_companion_filament_preset(req.material, &req.printer, &req.nozzle, &st.env);
-        let fil_rep = install_filament_preset(&fil.preset, &st.env, overwrite)?;
-        paths.extend(
-            fil_rep
-                .written_json_paths
-                .iter()
-                .map(|p| p.to_string_lossy().to_string()),
-        );
-    }
     Ok(ActionOutcomeDto {
         ok: true,
         message: format!(
@@ -1377,7 +1382,13 @@ fn split_destinations_cmd(
     let source = st.current_file.as_deref();
     let launch = out_path.is_none();
     let dest = plates::destination(source, out_path);
-    plates::destinations(output, source, &dest, plate_index.unwrap_or_default(), launch)
+    plates::destinations(
+        output,
+        source,
+        &dest,
+        plate_index.unwrap_or_default(),
+        launch,
+    )
 }
 
 #[tauri::command]
@@ -1396,9 +1407,18 @@ fn export_split_cmd(
     let output = st.geometry.for_export(result_id)?;
     let source = st.current_file.as_deref();
     let dest = plates::destination(source, out_path);
-    let confirmed = confirmed_paths.filter(|_| overwrite == Some(true)).unwrap_or_default();
-    let paths = plates::save(output, source, &dest, plate_index.unwrap_or_default(),
-        launch_solidcraft, smooth.unwrap_or(true), &confirmed)?;
+    let confirmed = confirmed_paths
+        .filter(|_| overwrite == Some(true))
+        .unwrap_or_default();
+    let paths = plates::save(
+        output,
+        source,
+        &dest,
+        plate_index.unwrap_or_default(),
+        launch_solidcraft,
+        smooth.unwrap_or(true),
+        &confirmed,
+    )?;
     drop(st);
     let first = &paths[0];
     let message = if launch_solidcraft {
@@ -1410,7 +1430,10 @@ fn export_split_cmd(
     Ok(ActionOutcomeDto {
         ok: true,
         message,
-        paths: paths.iter().map(|p| p.to_string_lossy().into_owned()).collect(),
+        paths: paths
+            .iter()
+            .map(|p| p.to_string_lossy().into_owned())
+            .collect(),
     })
 }
 

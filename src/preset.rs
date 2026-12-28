@@ -1000,6 +1000,55 @@ pub fn generate_process_preset(
     analysis: Option<&AnalysisReport>,
     env: &CrealityEnv,
 ) -> Result<GeneratedPresetBundle, String> {
+    generate_with_stock_layer(req, analysis, env, None)
+}
+
+/// Stock SPARKX processes outside the standard 0.4 mm nozzle's layer menu.
+/// Select the layer before deriving speeds, support Z distances, costs and names.
+pub fn generate_plate_preset(
+    req: &PresetRequest,
+    analysis: &AnalysisReport,
+    env: &CrealityEnv,
+) -> Result<GeneratedPresetBundle, String> {
+    let invalid = "PLATE_FIT: Invalid layer height for nozzle";
+    let stock = match req.nozzle.as_str() {
+        "0.2" => Some("0.10"),
+        "0.4" => None,
+        "0.6" => Some("0.30"),
+        "0.8" => Some("0.40"),
+        _ => return Err(invalid.into()),
+    };
+    if stock.is_some() && req.layer_height != LayerHeightChoice::Auto {
+        return Err(invalid.into());
+    }
+    if req.custom_overrides.keys().any(|k| {
+        matches!(
+            k.trim(),
+            "layer_height" | "inherits" | "compatible_printers" | "base_id"
+        )
+    }) {
+        return Err(invalid.into());
+    }
+    let bundle = generate_with_stock_layer(req, Some(analysis), env, stock)?;
+    if bundle
+        .preset
+        .get("enable_prime_tower")
+        .and_then(Value::as_str)
+        != Some("0")
+        || bundle.preset.get("print_sequence").and_then(Value::as_str) != Some("by layer")
+        || req.support_interface_material != SupportInterfaceMaterial::Same
+    {
+        return Err("PLATE_FIT: Purge tower not reserved".into());
+    }
+    Ok(bundle)
+}
+
+fn generate_with_stock_layer(
+    req: &PresetRequest,
+    analysis: Option<&AnalysisReport>,
+    env: &CrealityEnv,
+    stock: Option<&str>,
+) -> Result<GeneratedPresetBundle, String> {
     let mat_class = req.material.process_class();
 
     // Reject same-material misuse of dissimilar interface mode
@@ -1028,7 +1077,7 @@ pub fn generate_process_preset(
         .unwrap_or(20.0);
 
     // 3. Layer height
-    let lh_str = if let Some(s) = req.layer_height.as_mm_str() {
+    let lh_str = if let Some(s) = stock.or_else(||req.layer_height.as_mm_str()) {
         s.to_string()
     } else if let Some(a) = analysis {
         snap_layer_height(a.recommendations.layer_height)
@@ -1471,7 +1520,9 @@ pub fn generate_process_preset(
     put("bottom_surface_pattern", "monotonic");
     put(
         "top_surface_line_width",
-        if nozzle_f <= 0.25 {
+        if stock.is_some() {
+            &req.nozzle
+        } else if nozzle_f <= 0.25 {
             "0.20"
         } else if matches!(
             archetype,

@@ -127,7 +127,11 @@ impl AppState {
                 .custom_overrides
                 .retain(|k, _| !matches!(k.trim(), "name" | "print_settings_id"));
         }
-        let mut bundle = generate_process_preset(&plate_req, Some(analysis), &self.env)?;
+        let mut bundle = if output.plates.is_empty() {
+            generate_process_preset(&plate_req, Some(analysis), &self.env)?
+        } else {
+            invora_print_studio::preset::generate_plate_preset(&plate_req, analysis, &self.env)?
+        };
         let joints = output.plate_joints(target.plate_index);
         if output.surface {
             if let (Some(wall), Some(depth), Some(diameter)) =
