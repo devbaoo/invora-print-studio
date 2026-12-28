@@ -2,6 +2,9 @@ import React, { useCallback, useEffect, useMemo, useRef, useState, useSyncExtern
 import { createUpdater } from './lib/updater';
 import { PrintBasis } from './components/PrintBasis';
 import { useLayoutProfile } from './lib/useLayoutProfile';
+import { ask } from '@tauri-apps/plugin-dialog';
+import { needsRepack, plateMembers, plateOptions, promptDestinations, rememberPlate, requiredMargin, resetWideBrims, writePreset, type PlateProfile } from './lib/plateLayout';
+import { splitCopy } from './lib/splitCopy';
 import { CanvasTools, ShortcutSearch } from "./components/StudioChrome";
 import { strokeIntent, strokeGeometry, createSplitSession, canExport, cutMode, inspectPair, toggleHidden, sourceStroke, withSourceStroke, leavesDraft, openInitialDocument } from "./lib/splitSession";
 import { getCurrentWebview } from "@tauri-apps/api/webview";
@@ -42,6 +45,7 @@ import {
   savePrices,
   SplitError,
   splitByColor,
+  splitDestinations,
   splitMulti,
   strokeToCut,
   suggestCuts,
@@ -111,6 +115,12 @@ export function App() {
   const [jointFocusReq, setJointFocusReq] = useState<{reportIndex:number;seq:number} | null>(null);
   const [splitError, setSplitError] = useState<SplitError | null>(null);
   const profile = useLayoutProfile();
+  const [bedView, setBedView] = useState(false);
+  const [savedMembers, setSavedMembers] = useState<PlateProfile[]>([]);
+  const [exportedPaths, setExportedPaths] = useState<string[]>([]);
+  const editedProfiles = useRef(false);
+  const reviewPresets = useRef(false);
+  const [writes] = useState(createSplitSession);
   const [sourceJobs] = useState(createSplitSession);
   const [sourceBusy, setSourceBusy] = useState(false);
   const [pointMoveReq, setPointMoveReq] = useState<{deltaMm:number;seq:number} | null>(null);
@@ -176,25 +186,43 @@ export function App() {
     resultIsSurface ? cutSpecs.filter(c => c.enabled && c.stroke_kind === 'seam').length : 0);
 
   const profileTab = activeTab === 'analyze' || activeTab === 'preset' || activeTab === 'cost';
+  const pt = splitCopy(lang);
+  const plates = splitResult?.plates ?? [];
+  const plateIndex = profile.input?.plate_index ?? 0;
+  const plate = plates[plateIndex];
+  const plateLabel = plate ? pt.plate(plateIndex+1,plates.length) : undefined;
   const layoutActive = profile.active && profile.input?.result_id === splitResult?.result_id;
+  const printPlate = (reviewing && bedView) || (profileTab && layoutActive) ? plate : undefined;
+  // Snapshot by original part index so packing can reorder plates or split an edited group.
+  const members = plate && profile.input ? rememberPlate(savedMembers,plate,{
+    req:profile.input.req, power:profile.input.power,
+    margin:profile.data?.required_margin_mm ?? requiredMargin(profile.input.req),
+  }) : savedMembers;
+  const unsafe = needsRepack(plates,members);
   const layout = layoutActive ? profile.data : undefined;
   const printReq = layoutActive ? profile.input!.req : req;
   const printPower = layoutActive ? profile.input!.power : power;
   const printModel = model && layout ? { ...model, ...layout,
     analysis: {...layout.analysis, volume_cm3:layout.mesh_summary.volume_cm3},
     bundle_error:null, slicer_metrics:null } : model;
-  const presetBusy = busyAction || (layoutActive ? !layout : sourceBusy);
+  const presetBusy = busyAction || (layoutActive ? !layout || unsafe || !exportReady : sourceBusy);
   const resetReview = useCallback(() => {
     setSplitError(null);
+    writes.invalidate();
+    setBedView(false);
+    setExportedPaths([]);
     profile.clear();
     setHiddenPartIds([]);
     setIsolatedPart(null);
     setSelectedPartId(null);
     setJointFocusReq(null);
     setShowJoints(true);
-  }, [profile.clear]);
+  }, [profile.clear,writes]);
   const invalidate = useCallback(() => {
     session.invalidate();
+    if (editedProfiles.current) reviewPresets.current = true;
+    editedProfiles.current = false;
+    setSavedMembers([]);
     setSplitResult(null);
     setResultIsSurface(false);
     setShowSplitView(false);
@@ -232,6 +260,7 @@ export function App() {
     if (!resultIsSurface || !splitResult || pair?.peg_part == null) return;
     const rest = inspectPair(splitResult.preview_parts.map(p => p.part_index), pair);
     if (!rest) return;
+    setBedView(false);
     setSelectedPartId(pair.peg_part);
     setHiddenPartIds(rest);
     setIsolatedPart(null);
@@ -279,8 +308,18 @@ export function App() {
   }, [leavingDraft]);
 
   const selectBasis = (useSplit: boolean) => {
+    writes.invalidate();
     if (!useSplit) { profile.useSource(); return; }
-    if (splitResult && exportReady) profile.select({result_id:splitResult.result_id, req, power, smooth:!resultIsSurface && exportSmooth});
+    if (splitResult && exportReady) profile.select({result_id:splitResult.result_id, plate_index:plateIndex, req, power, smooth:!resultIsSurface && exportSmooth});
+  };
+  const choosePlate = (index:number) => {
+    if (!splitResult || !plates[index] || splitting) return;
+    writes.invalidate();
+    setSavedMembers(members);
+    const settings = members[plates[index].placements[0].part_index];
+    profile.select({result_id:splitResult.result_id,plate_index:index,smooth:false,req:settings.req,power:settings.power});
+    setBedView(true);
+    showAll();
   };
   const reportFailure = useCallback((error:unknown) => {
     if (!(error instanceof SplitError)) { pushToast('err', String(error)); return; }
@@ -323,6 +362,7 @@ export function App() {
       setSourceBusy(false);
       setLoading(true);
       invalidate();
+      reviewPresets.current = false;
       setModel(null);
       setHiddenCutIds([]);
       setCollapsed(false);
@@ -416,45 +456,52 @@ export function App() {
   };
   const handleUpdateReq = (patch:Partial<PresetRequest>) => {
     const next = {...printReq,...patch};
-    if (layoutActive) { profile.update({req:next}); return; }
+    writes.invalidate();
+    if (layoutActive) { if (plate) editedProfiles.current = true; profile.update({req:next}); return; }
     setReq(next);
     void updateSource(next,power);
   };
   const handleUpdatePower = (patch:Partial<PowerSettings>) => {
     const next = {...printPower,...patch};
-    if (layoutActive) { profile.update({power:next}); return; }
+    writes.invalidate();
+    if (layoutActive) { if (plate) editedProfiles.current = true; profile.update({power:next}); return; }
     setPower(next);
     void updateSource(req,next);
   };
 
-  const handleInstallPreset = useCallback(
-    async (includeFilament: boolean) => {
-      if (presetBusy || !printModel?.bundle?.validation.valid) return;
-      setBusyAction(true);
-      try {
-        const res = await installPreset(printReq, includeFilament, true, layout?.result_id);
-        pushToast("ok", res.message);
-      } catch (err) {
-        pushToast("err", String(err));
-      } finally {
-        setBusyAction(false);
-      }
-    },
-    [printReq, layout, presetBusy, printModel, pushToast],
-  );
-
-  const handleExportPreset = useCallback(async () => {
-    if (presetBusy || !printModel?.bundle?.validation.valid) return;
+  const handlePreset = async (install:boolean, includeFilament=false, fromReview=false) => {
+    // Quick actions always bind to a verified split target, even after viewing the source tab.
+    const split = fromReview || layoutActive;
+    const data = split ? profile.data : undefined;
+    const request = split ? profile.input?.req : req;
+    if (!request || busyAction) return;
+    if (split) {
+      if (!exportReady || unsafe || !data?.bundle.validation.valid || data.result_id !== splitResult?.result_id || data.plate_index !== plateIndex) return;
+    } else if (sourceBusy || !model?.bundle?.validation.valid) return;
+    const pending = writes.start();
+    const valid = split ? profile.current() : sourceJobs.current();
+    const current = () => pending() && valid();
     setBusyAction(true);
     try {
-      const res = await exportPreset(printReq, true, null, true, layout?.result_id);
-      pushToast("ok", res.message);
+      let path:string|null = null;
+      if (!install && plate && data) {
+        const name = data.bundle.effective.preset_name.replace(/[<>:"/\\|?*]/g,'_');
+        path = await pickSavePath(`${name}.json`,'json');
+        if (!path || !current()) return;
+        if (!/\.json$/i.test(path)) path += '.json';
+      }
+      const res = await writePreset(overwrite => install
+        ? installPreset(request,includeFilament,overwrite,data?.result_id,plateIndex)
+        : exportPreset(request,!path,path,overwrite,data?.result_id,plateIndex), current,
+      paths => ask(`${lang === 'vi' ? 'Ghi đè preset đã có?' : 'Replace the existing preset?'}\n${paths}`, {kind:'warning'}));
+      if (res && current()) {
+        const success = install ? `Preset installed. Restart Creality Print to see it.` : `Preset saved: ${res.paths[0] ?? path}`;
+        pushToast(res.ok ? 'ok' : 'err',res.ok && lang === 'en' && plate && data ? success : res.message);
+      }
     } catch (err) {
-      pushToast("err", String(err));
-    } finally {
-      setBusyAction(false);
-    }
-  }, [printReq, layout, presetBusy, printModel, pushToast]);
+      if (current()) pushToast('err', String(err).startsWith('PLATE_FIT:') ? pt.clearance : String(err));
+    } finally { setBusyAction(false); }
+  };
 
   const handlePickCutPoint = useCallback(
     (p: [number, number, number], n?: [number, number, number]) => {
@@ -628,7 +675,7 @@ export function App() {
     }
   };
 
-  const runPreview = async (byColor: boolean, isolateCutId?: number) => {
+  const runPreview = async (byColor: boolean, isolateCutId?: number, resetBrims=false) => {
     if (!model || draftActive || splitting) return;
     const mode = cutMode(cutSpecs);
     if (!byColor && mode === 'empty') return;
@@ -639,13 +686,19 @@ export function App() {
       chamfer: splitParams.chamfer, min_wall: splitParams.min_wall,
     }));
     const current = session.start();
+    const quality = surface && splitParams.arrange_plate;
+    const seed:PlateProfile = {req,power,margin:requiredMargin(req)};
+    const prior = resetBrims ? resetWideBrims(members) : members;
+    const profiles = prior.length === cuts.length + 1 ? prior : Array<PlateProfile>(cuts.length + 1).fill(seed);
+    const selectedId = plate?.placements[0].part_index;
+    setSavedMembers(quality ? profiles : []);
     resetReview();
     setSplitResult(null);
     setShowSplitView(false);
     setResultIsSurface(false);
     setSplitting(true);
     try {
-      const res = byColor ? await splitByColor({
+      const res:MultiSplitResponseDto = byColor ? await splitByColor({
         joint: splitParams.joint,
         radial_clear: splitParams.radial_clear,
         axial_clear: splitParams.axial_clear,
@@ -653,13 +706,21 @@ export function App() {
         min_wall: splitParams.min_wall,
         arrange_plate: splitParams.arrange_plate,
         small_patch_policy: smallPatchPolicy,
-      }) : await splitMulti(cuts, splitParams.arrange_plate, lang);
+      }) : await splitMulti(cuts, splitParams.arrange_plate, lang, quality ? plateOptions(profiles) : undefined);
       if (!current()) return;
       const index = cuts.findIndex(c => c.id === isolateCutId);
       const owner = res.reports[index]?.peg_part;
       if (surface && owner != null) {
         setIsolatedPart(owner);
         setSelectedPartId(owner);
+      }
+      if (res.plates?.length) {
+        const inherited = plateMembers(res.plates,profiles);
+        const selected = Math.max(0,res.plates.findIndex(p => p.placements.some(m => m.part_index === (owner ?? selectedId))));
+        const {req,power} = inherited[selected];
+        if (canExport(res,cuts.length)) profile.select({result_id:res.result_id,plate_index:selected,smooth:false,req,power});
+        setBedView(owner == null);
+        if (reviewPresets.current) { pushToast('info',pt.resetProfiles); reviewPresets.current = false; }
       }
       setResultIsSurface(surface);
       setSplitResult(res);
@@ -677,22 +738,37 @@ export function App() {
   const handleExportSplit = useCallback(
     async (launchSolidcraft: boolean) => {
       if (!splitResult || !exportReady) { pushToast('err', t.solidcraft.exportNeedsSplit); return; }
-      const current = session.current();
+      if (unsafe) { pushToast('err',pt.clearance); return; }
+      if (busyAction) return;
+      const valid = session.current();
+      const pending = writes.start();
+      const current = () => pending() && valid();
+      setBusyAction(true);
       try {
         let outPath: string | null = null;
         if (!launchSolidcraft && model) {
           const stem = model.file_name.replace(/\.[^.]+$/, "");
           outPath = await pickSavePath(`${stem}_split.3mf`, ["3mf", "stl"]);
           if (!outPath) return;
+          if (!/\.[^./\\]+$/.test(outPath)) outPath += '.3mf';
         }
         if (!current()) return;
-        const res = await exportSplit(outPath, launchSolidcraft, !resultIsSurface && exportSmooth, splitResult.result_id);
-        if (current()) pushToast(res.ok ? 'ok' : 'err', res.message);
+        const destinations = await splitDestinations(splitResult.result_id,outPath,plateIndex);
+        if (!current()) return;
+        const overwrite = await promptDestinations(destinations,lang,ask);
+        if (!current() || overwrite === null) return;
+        const res = await exportSplit(outPath, launchSolidcraft, !resultIsSurface && exportSmooth,
+          splitResult.result_id,plateIndex,overwrite ? destinations.existing : []);
+        if (!current()) return;
+        if (res.ok) setExportedPaths(res.paths);
+        const message = res.ok && !launchSolidcraft && lang === 'en' && res.paths.length
+          ? `Saved ${res.paths.length} file${res.paths.length === 1 ? '' : 's'}: ${res.paths[0]}` : res.message;
+        pushToast(res.ok ? 'ok' : 'err', message);
       } catch (err) {
         if (current()) pushToast('err', String(err));
-      }
+      } finally { setBusyAction(false); }
     },
-    [model, pushToast, exportSmooth, resultIsSurface, splitResult, exportReady, t, session],
+    [model, pushToast, exportSmooth, resultIsSurface, splitResult, exportReady, t, session, unsafe, pt.clearance, busyAction, writes, plateIndex, lang],
   );
 
   // Single-owner keyboard dispatcher (SolidCraft-aligned); see lib/shortcuts.ts.
@@ -892,6 +968,7 @@ export function App() {
         <Viewport3D
           parts={model?.preview_parts ?? []}
           splitParts={splitResult?.preview_parts ?? null}
+          printPlate={printPlate}
           showSplit={reviewing || (profileTab && layoutActive)}
           splitError={splitError}
           onClearSplitError={() => setSplitError(null)}
@@ -907,12 +984,12 @@ export function App() {
           onSelectPart={selectPart}
           isolatedPart={reviewing ? isolatedPart : null}
           onIsolatePart={id => { setJointFocusReq(null); setIsolatedPart(id); }}
-          showJoints={reviewing && showJoints}
+          showJoints={reviewing && !printPlate && showJoints}
           jointFocusReq={reviewing ? jointFocusReq : null}
           pointMoveReq={pointMoveReq}
           onPointDragMm={setPointDragMm}
           joints={joints}
-          explodeMm={reviewing ? explodeMm : 0}
+          explodeMm={reviewing && !printPlate ? explodeMm : 0}
           onExplodeChange={setExplodeMm}
           cutPlaneZ={null}
           cutSpecs={activeTab === "split" ? cutSpecs : []}
@@ -924,7 +1001,7 @@ export function App() {
           cameraViewReq={cameraViewReq}
           wireframe={wireframe}
           onToggleWireframe={() => setWireframe((v) => !v)}
-          showPlate={showPlate}
+          showPlate={!!printPlate || showPlate}
           onTogglePlate={() => setShowPlate((v) => !v)}
           brushActionReq={brushActionReq}
           onBrushDraftState={setBrushDraft}
@@ -1020,7 +1097,10 @@ export function App() {
         ) : <aside className={`studio-inspector${splitActive ? ' inspector-split' : ''}`}>
           <div className={splitActive ? 'flex flex-1 flex-col min-h-0' : 'flex-1 overflow-y-auto studio-scroll p-4'}>
             {model && profileTab && splitResult && exportReady && <PrintBasis lang={lang} active={layoutActive}
-              data={layout} busy={profile.busy} error={profile.error} onRetry={() => profile.update({})} onSelect={selectBasis}/>}
+              plateLabel={plateLabel} data={layout} busy={profile.busy} error={profile.error} onRetry={() => profile.update({})} onSelect={selectBasis}/>}
+            {profileTab && layoutActive && unsafe && <p role="alert" className="mb-3 text-sm" style={{color:'var(--studio-warn)'}}>
+              {pt.clearance} <button className="underline" onClick={() => { setShowSplitView(true); navigate('split'); }}>{pt.bed}</button>
+            </p>}
             {activeTab === "install" ? (
               <InstallTab
                 env={env}
@@ -1081,7 +1161,8 @@ export function App() {
               layoutActive && !layout ? null : <AnalyzeTab model={printModel!} lang={lang} onNavigate={navigate} />
             ) : activeTab === "preset" ? (
               <PresetTab
-                key={layoutActive ? profile.input?.result_id : 'source'}
+                key={layoutActive ? `${profile.input?.result_id}:${plateIndex}` : 'source'}
+                printPlate={layoutActive && !!plate}
                 req={printReq}
                 bundle={layoutActive ? layout?.bundle ?? null : model.bundle}
                 bundleError={layoutActive ? null : model.bundle_error}
@@ -1090,8 +1171,8 @@ export function App() {
                 lang={lang}
                 busy={presetBusy}
                 onUpdateReq={(p) => void handleUpdateReq(p)}
-                onInstall={(inc) => void handleInstallPreset(inc)}
-                onExport={() => void handleExportPreset()}
+                onInstall={(inc) => void handlePreset(true,inc)}
+                onExport={() => void handlePreset(false)}
               />
             ) : activeTab === "split" ? (
               <SplitTab
@@ -1102,6 +1183,17 @@ export function App() {
                 modelBounds={{ min: model.mesh_summary.bbox_min, max: model.mesh_summary.bbox_max }}
                 canUndo={cutHistory.length > 0}
                 result={splitResult}
+                exportedPaths={exportedPaths}
+                onResetBrims={splitError?.code === 'plate' && savedMembers.some(m => m.margin > 10)
+                  ? () => void runPreview(false,undefined,true) : undefined}
+                plateUI={plate && profile.input ? {
+                  index:plateIndex,bed:bedView,unsafe,req:profile.input.req,
+                  installed:!!env?.creality.installed,ready:!busyAction && !!profile.data?.bundle.validation.valid,
+                  material:env?.catalog.find(c => c.material === profile.input?.req.material)?.name,
+                  data:profile.data,error:profile.error,onChoose:choosePlate,
+                  onOptimize:() => void runPreview(false),
+                  onWrite:() => void handlePreset(!!env?.creality.installed,false,true),
+                } : undefined}
                 splitting={splitting}
                 splitError={splitError}
                 focusedReportIndex={jointFocusReq?.reportIndex ?? null}
@@ -1141,7 +1233,7 @@ export function App() {
                 showJoints={showJoints}
                 onShowJoints={setShowJoints}
                 explodeMm={explodeMm}
-                onExplodeChange={setExplodeMm}
+                onExplodeChange={mm => { if (bedView) showAll(); setBedView(false); setExplodeMm(mm); }}
                 onShowAll={showAll}
                 onSetTool={handleSetTool}
                 onAddPlane={handleAddPlane}
@@ -1161,7 +1253,7 @@ export function App() {
                 }}
                 onRunMultiSplit={id => void runPreview(false, id)}
                 exportSmooth={exportSmooth}
-                onChangeExportSmooth={v => { profile.clear(); setExportSmooth(v); }}
+                onChangeExportSmooth={v => { writes.invalidate(); profile.clear(); setExportSmooth(v); }}
                 onExport3mf={() => void handleExportSplit(false)}
                 onOpenSolidcraft={() => void handleExportSplit(true)}
               />
@@ -1192,8 +1284,8 @@ export function App() {
           <span className="triangle-label">{(profileTab && layout ? layout.mesh_summary.total_triangles : model.mesh_summary.total_triangles).toLocaleString(lang)} {t.analyze.triangles.toLowerCase()}</span>
           {!(profileTab && layoutActive) && <span className="height-label">{t.workspace.height} {modelHeightMm?.toLocaleString(lang, {maximumFractionDigits: 2})} mm</span>}
         </>}
-        <span className="printer-label"><Printer size={15}/>{req.printer} · {req.nozzle} mm</span>
-        <span>{!isTauriRuntime() ? t.workspace.demo : reviewing ? t.workspace.preview : profileTab && layoutActive ? t.preset.assembly : model ? t.workspace.original : t.noFile}</span>
+        <span className="printer-label"><Printer size={15}/>{printReq.printer} · {printReq.nozzle} mm</span>
+        <span>{!isTauriRuntime() ? t.workspace.demo : printPlate ? plateLabel : reviewing ? t.workspace.preview : profileTab && layoutActive ? t.preset.assembly : model ? t.workspace.original : t.noFile}</span>
       </footer>
       {searchOpen && <ShortcutSearch lang={lang} onClose={() => setSearchOpen(false)}/>}
       <ToastStack

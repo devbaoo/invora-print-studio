@@ -211,3 +211,103 @@ test('blocked seam result cannot export or claim a ready fit; color results have
   assert.doesNotMatch(text(color), /Peg:|Socket:/);
   assert.match(text(color), /Smooth/);
 });
+
+const arranged = { ...result, plates: [1,0].map(part_index=>({ margin_mm:10, placements:[{
+  part_index,contact_mm2:40,overhang_mm2:11,score:85,reason:'flat',caution:true,
+}] })) };
+const plateUI = {index:1, bed:true, installed:true, req:{material:'Pla',nozzle:'0.4'}, ready:true,
+  data:{bundle:{effective:{preset_name:'SPARKX Ban 02',layer_height_mm:'0.12',wall_loops:4,infill_density_pct:15,brim_width_mm:5, support_mode:'Tree'}},cost:{total_vnd:3000,print_hours:1.2,filament_g:11}}};
+
+test('bed review replaces exploded assembly, shows only current plate and distinguishes all-file export', () => {
+  const props = {showSplit:true, result:arranged, plateUI};
+  const html=render(props);
+  assert.match(text(html), /Bàn in.*Bàn 2 \/ 2.*Tối ưu lại/);
+  assert.match(text(html), /SPARKX Ban 02.*Cài preset.*Xuất 2 tệp 3MF/);
+  assert.doesNotMatch(html, /type="range"|Đầu và cổ/);
+  assert.match(html, /aria-label="Bàn sau"[^>]*disabled/);
+  const en = text(render({...props,lang:'en'}));
+  assert.match(en,/Print bed.*Plate 2 \/ 2.*Optimize again/);
+  assert.match(en,/Torso.*Flat.*Install preset.*Export 2 3MF files/);
+  assert.doesNotMatch(en,/Head/);
+  assert.doesNotMatch(text(render({showSplit:true,result,lang:'en'})),/Print bed|Install preset/);
+});
+
+test('missing Creality offers JSON, failed presets allow 3MF, insufficient margin blocks both', () => {
+  const page = (patch={}) => render({lang:'en',showSplit:true,result:arranged,plateUI:{...plateUI,...patch}});
+  const disabled = (html:string,label:string) => html.match(/<button[^>]*>[\s\S]*?<\/button>/g)?.find(b=>b.includes(label))?.includes('disabled');
+  assert.match(text(page({installed:false})),/Save JSON/);
+  const failed=page({error:'Preset unavailable',ready:false,data:undefined});
+  assert.equal(disabled(failed,'Install preset'),true);
+  assert.equal(disabled(failed,'Export 2 3MF files'),false);
+  const blocked = page({unsafe:true});
+  assert.equal(disabled(blocked,'Install preset'),true);
+  assert.equal(disabled(blocked,'Export 2 3MF files'),true);
+});
+
+test('plate fit failures identify the affected part and give the operator a next step', async () => {
+  const { SplitError } = await vite.ssrLoadModule('/src/lib/api.ts');
+  assert.match(SplitError.from('PLATE_FIT:Head','vi').message,/Head.*tách nhỏ/i);
+  assert.match(SplitError.from('PLATE_FIT:Head','en').message,/Head.*split/i);
+});
+
+test('native IPC uses the same plate for analysis, process write and export and rejects stale plates', async () => {
+  const api = await vite.ssrLoadModule('/src/lib/api.ts');
+  const {DEFAULT_PRESET_REQUEST:req, DEFAULT_POWER_SETTINGS:power} = await vite.ssrLoadModule('/src/lib/types.ts');
+  const fake = await api.splitMulti([plane],false);
+  const calls:any[]=[];
+  const original = globalThis.window;
+  globalThis.window = {__TAURI_INTERNALS__:{invoke:async (cmd:string,args:any)=>{
+    calls.push({cmd,args});
+    if (cmd==='analyze_split_cmd') return {...args.target};
+    return {ok:true,paths:[],existing:[]};
+  }}} as any;
+  try {
+    await api.analyzeSplit(fake.result_id,req,power,false,1);
+    await assert.rejects(api.installPreset(req,false,false,fake.result_id,0));
+    await api.installPreset(req,false,false,fake.result_id,1);
+    assert.deepEqual(calls[0].args.target,calls[1].args.target);
+    assert.equal(calls[1].args.includeFilament,false);
+    assert.equal(calls[1].args.overwrite,false);
+    assert.equal(calls[1].args.target.plate_index,1);
+    await api.splitDestinations(fake.result_id,null,1);
+    await api.exportSplit(null,true,false,fake.result_id,1,['a.3mf']);
+    assert.equal(calls[2].args.plateIndex,1);
+    assert.deepEqual(calls[3].args.confirmedPaths,['a.3mf']);
+    assert.equal(calls[3].args.overwrite,true);
+    await api.invalidateSplit();
+    await assert.rejects(api.installPreset(req,false,false,fake.result_id,1));
+    await assert.rejects(api.exportSplit(null,true,false,fake.result_id,1));
+  } finally { globalThis.window = original; }
+});
+
+test('failed packing with a custom wide brim offers recovery without editing cuts',()=>{
+  const html=render({lang:'en',splitError:{code:'plate',message:'Head',cutIds:[]},onResetBrims:()=>{}});
+  assert.match(text(html),/Head.*Reset wide brims/);
+});
+
+test('review lists every completed file and marks one-piece orientation cautions',()=>{
+  const html=render({lang:'en',showSplit:true,result:arranged,plateUI,exportedPaths:['model_ban-01.3mf','model_ban-02.3mf']});
+  assert.match(text(html),/model_ban-01.3mf.*model_ban-02.3mf/);
+  assert.match(text(html),/Check stability/);
+});
+
+test('one click in bed preview writes only the selected process; 3MF never invokes the preset action', async () => {
+  const {SplitReview} = await vite.ssrLoadModule('/src/tabs/splitReview.tsx');
+  const actions:string[]=[];
+  const tree=SplitReview({lang:'en',result:arranged,resultIsSurface:true,canExport:true,explodeMm:30,
+    hiddenPartIds:[],isolatedPart:null,selectedPartId:1,plateUI:{...plateUI,onWrite:()=>actions.push('preset')},
+    onAnalyzeResult:()=>actions.push('edit'),onExport3mf:()=>actions.push('files')});
+  const buttons = new Map<string,()=>void>();
+  const visit = (node:any) => {
+    if (Array.isArray(node)) return node.forEach(visit);
+    if (!node?.props) return;
+    if (node.type === 'button' && !node.props.disabled) buttons.set(renderToStaticMarkup(node), node.props.onClick);
+    visit(node.props.children);
+  };
+  visit(tree);
+  const click = (label:string) => [...buttons].find(([html])=>html.includes(label))![1]();
+  click('Install preset');
+  assert.deepEqual(actions,['preset']);
+  click('Export 2 3MF files');
+  assert.deepEqual(actions,['preset','files']);
+});

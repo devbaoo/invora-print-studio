@@ -69,3 +69,11 @@ test('a split estimate never exposes the original-file slicer action', () => {
   assert.ok(updating.includes('type="range"'));
   assert.ok(!updating.includes('900 ₫'));
 });
+
+test('quality plate edits expose nozzle and brim but never a companion filament install', () => {
+  const html = renderToStaticMarkup(createElement(PresetTab, {lang:'en',req:DEFAULT_PRESET_REQUEST,catalog:[],
+    crealityInstalled:true,bundle,printPlate:true}));
+  assert.match(html,/Nozzle/);
+  assert.match(html,/Bed brim \(mm\)/);
+  assert.doesNotMatch(html,/Include Easy-Peel filament preset/i);
+});

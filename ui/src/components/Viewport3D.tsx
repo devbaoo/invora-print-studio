@@ -8,7 +8,8 @@ import {
 } from "../lib/studioGeometry.ts";
 import { minDraftPoints, strokeIntent } from "../lib/splitSession.ts";
 import { seamName, partName } from "../lib/splitCopy";
-import type { SplitReportDto } from "../lib/types";
+import type { PrintPlate, SplitReportDto } from "../lib/types";
+import { plateMatrix, PLATE_MM } from '../lib/plateLayout';
 import type { BrushAction } from "../lib/shortcuts.ts";
 import type {
   BrushShape,
@@ -25,6 +26,7 @@ import { COPY } from "../lib/i18n";
 interface Viewport3DProps {
   parts: PreviewPartDto[];
   splitParts: PreviewPartDto[] | null;
+  printPlate?: PrintPlate;
   showSplit: boolean;
   onToggleSplitView: (v: boolean) => void;
   joints: JointSiteDto[];
@@ -80,7 +82,6 @@ interface Viewport3DProps {
   children?: React.ReactNode; // empty state overlay
 }
 
-const PLATE_MM = 260;
 const PART_COLORS_LIGHT = [0xd8d3c6, 0x52779b, 0x5f856e, 0xb86f52, 0xc7a35a, 0x846a8c];
 const PART_COLORS_DARK = [0xc8c3b8, 0x678cb0, 0x709980, 0xc97f62, 0xd4b068, 0x997da1];
 
@@ -154,6 +155,7 @@ function buildStrokeTube(
 export const Viewport3D: React.FC<Viewport3DProps> = ({
   parts,
   splitParts,
+  printPlate,
   showSplit,
   onToggleSplitView,
   joints,
@@ -185,7 +187,12 @@ export const Viewport3D: React.FC<Viewport3DProps> = ({
   pointMoveReq, jointFocusReq, splitError, onClearSplitError, resultIsSurface = false,
   children,
 }) => {
-  const activeParts = showSplit && splitParts && splitParts.length > 0 ? splitParts : parts;
+  const activeParts = React.useMemo(() => {
+    if (!showSplit || !splitParts?.length) return parts;
+    if (!printPlate) return splitParts;
+    const ids = new Set(printPlate.placements.map(p => p.part_index));
+    return splitParts.filter(p => ids.has(p.part_index));
+  }, [parts, splitParts, showSplit, printPlate]);
   const containerRef = useRef<HTMLDivElement | null>(null);
   const [wireframeLocal, setWireframe] = useState(false);
   const [showPlateLocal, setShowPlate] = useState(true);
@@ -248,7 +255,7 @@ export const Viewport3D: React.FC<Viewport3DProps> = ({
   const rejected = visibleCuts.filter(c=>conflicts.includes(c.id));
   const selected = visibleCuts.find(c=>c.id===selectedCutId);
   const seam = selected?.stroke_kind==='seam' ? selected : undefined;
-  const activeReport = showSplit && resultIsSurface && showJoints && isolatedPart == null
+  const activeReport = !printPlate && showSplit && resultIsSurface && showJoints && isolatedPart == null
     ? visibleJoint(reports, activeParts.map(p=>p.part_index).filter(id=>!hiddenPartIds.includes(id)),
         selectedPartId, jointFocusReq?.reportIndex ?? null)
     : undefined;
@@ -278,6 +285,7 @@ export const Viewport3D: React.FC<Viewport3DProps> = ({
       if (selection && selectedPartId===mesh.userData.id) return new THREE.Box3().setFromObject(mesh);
       box.expandByObject(mesh);
     }
+    if (printPlate && plateGroupRef.current) box.expandByObject(plateGroupRef.current);
     return box;
   };
   const fitView = (view:CameraPreset) => {
@@ -722,28 +730,16 @@ export const Viewport3D: React.FC<Viewport3DProps> = ({
     const palette = theme === "dark" ? PART_COLORS_DARK : PART_COLORS_LIGHT;
 
     for (const part of activeParts) {
-      const raw = part.positions;
-      const converted = new Float32Array(raw.length);
-      // Map CAD (x, y, z) -> Three.js (x - cx, z - zBase, -(y - cy))
-      for (let i = 0; i < raw.length; i += 3) {
-        converted[i] = raw[i] - cx;
-        converted[i + 1] = raw[i + 2] - zBase;
-        converted[i + 2] = -(raw[i + 1] - cy);
-      }
+      // Apply the export transform to copies, never recenter the plate or mutate the assembly.
+      const pose = printPlate?.placements.find(p => p.part_index === part.part_index);
+      const converted = new Float32Array(part.positions);
       const geo = new THREE.BufferGeometry();
-      geo.setAttribute("position", new THREE.BufferAttribute(converted, 3));
-      if (part.normals && part.normals.length === converted.length) {
-        const nrm = new Float32Array(part.normals.length);
-        // CAD normal (nx, ny, nz) -> Three.js (nx, nz, -ny)
-        for (let i = 0; i < nrm.length; i += 3) {
-          nrm[i] = part.normals[i];
-          nrm[i + 1] = part.normals[i + 2];
-          nrm[i + 2] = -part.normals[i + 1];
-        }
-        geo.setAttribute("normal", new THREE.BufferAttribute(nrm, 3));
-      } else {
-        geo.computeVertexNormals();
+      geo.setAttribute('position', new THREE.BufferAttribute(converted, 3));
+      if (part.normals?.length === converted.length) {
+        geo.setAttribute('normal', new THREE.BufferAttribute(new Float32Array(part.normals), 3));
       }
+      geo.applyMatrix4(pose ? plateMatrix(pose) : new THREE.Matrix4().makeRotationX(-Math.PI / 2).setPosition(-cx,-zBase,cy));
+      if (!geo.hasAttribute('normal')) geo.computeVertexNormals();
 
       let mat: THREE.MeshStandardMaterial;
       if (part.vertex_colors && part.vertex_colors.length === converted.length) {
@@ -773,7 +769,7 @@ export const Viewport3D: React.FC<Viewport3DProps> = ({
       partMeshesRef.current.push({mesh,dir:part.explode_dir,pick:surfacePicker(mesh)});
     }
     group.userData={cx,cy,zBase,sizeX:maxX-minX,sizeY:maxY-minY,sizeZ:maxZ-minZ};
-  }, [activeParts]);
+  }, [activeParts, printPlate]);
 
   // Only rebuild the expensive triangle buffers when changing geometry, never on hover or theme.
   useEffect(()=>{
@@ -845,7 +841,7 @@ export const Viewport3D: React.FC<Viewport3DProps> = ({
 
   // Update explode offset smoothly
   useEffect(() => {
-    const k = showSplit ? explodeMm : 0;
+    const k = showSplit && !printPlate ? explodeMm : 0;
     for (const { mesh, dir } of partMeshesRef.current) {
       mesh.position.copy(explodeOffset(dir,k));
     }
@@ -860,6 +856,7 @@ export const Viewport3D: React.FC<Viewport3DProps> = ({
     setMenu(null);
   },[parts]);
   useEffect(()=>{
+    if (printPlate) { fitView('home'); return; }
     const shoulderR=cutSpecs.find(c=>c.stroke_kind==='seam' && c.label==='Right shoulder');
     const shoulderL=cutSpecs.find(c=>c.stroke_kind==='seam' && c.label==='Left shoulder');
     if (!manualFront.current && shoulderR && shoulderL) {
@@ -876,7 +873,7 @@ export const Viewport3D: React.FC<Viewport3DProps> = ({
     const group=jointGroupRef.current;
     if (!group) return;
     disposeGroup(group);
-    if (!showSplit || !showJoints || !resultIsSurface || !explodeMm) return;
+    if (printPlate || !showSplit || !showJoints || !resultIsSurface || !explodeMm) return;
     reports.forEach(report=>{
       if (report.socket_part==null || report.peg_part==null || report.socket_part===report.peg_part) return;
       const socketOwner=meshFor(report.socket_part), pegOwner=meshFor(report.peg_part);
@@ -900,7 +897,7 @@ export const Viewport3D: React.FC<Viewport3DProps> = ({
   },[jointFocusReq?.seq,jointFocusReq?.reportIndex,activeReport,explodeMm]);
   useEffect(()=>{
     const camera = cameraRef.current;
-    if (!showSplit || !resultIsSurface || !camera || jointFocusReq || isolatedPart != null) return;
+    if (printPlate || !showSplit || !resultIsSurface || !camera || jointFocusReq || isolatedPart != null) return;
     frameExploded(camera, target, shownBox());
   }, [explodeMm]);
   useEffect(()=>{
@@ -1539,7 +1536,7 @@ export const Viewport3D: React.FC<Viewport3DProps> = ({
         </div>
         <div className={`absolute right-4 bottom-4 flex items-center p-1 ${card}`} style={tone}>
           <button className={icon} title={`${t.wireframe} (W)`} aria-pressed={wireframe} style={wireframe?chosen:{}} onClick={toggleWireframe}><Grid3x3 size={16}/></button>
-          <button className={icon} title={`${t.plate} (P)`} aria-pressed={showPlate} style={showPlate?chosen:{}} onClick={togglePlate}><Layers size={16}/></button>
+          <button className={icon} disabled={!!printPlate} title={`${t.plate} (P)`} aria-pressed={showPlate} style={showPlate?chosen:{}} onClick={togglePlate}><Layers size={16}/></button>
           <button className={icon} title={vi?'Thu nhỏ':'Zoom out'} onClick={()=>zoom(1.2)}><Minus size={16}/></button>
           <span ref={zoomLabel} className="tabular-nums text-center min-w-11"/>
           <button className={icon} title={vi?'Phóng to':'Zoom in'} onClick={()=>zoom(1/1.2)}><Plus size={16}/></button>

@@ -26,6 +26,7 @@ interface PresetTabProps {
   crealityInstalled: boolean;
   lang: Lang;
   busy: boolean;
+  printPlate?: boolean;
   onUpdateReq: (patch: Partial<PresetRequest>) => void;
   onInstall: (includeFilament: boolean) => void;
   onExport: () => void;
@@ -57,11 +58,12 @@ export const PresetTab: React.FC<PresetTabProps> = ({
   crealityInstalled,
   lang,
   busy,
+  printPlate,
   onUpdateReq,
   onInstall,
   onExport,
 }) => {
-  const [includeFilament, setIncludeFilament] = useState(true);
+  const [includeFilament, setIncludeFilament] = useState(!printPlate);
   const t = COPY[lang].preset;
   const eff = bundle?.effective;
 
@@ -148,6 +150,22 @@ export const PresetTab: React.FC<PresetTabProps> = ({
           ))}
         </select>
       </div>
+
+      {printPlate && <div className="grid grid-cols-2 gap-3 text-xs font-medium">
+        <label>{lang === 'vi' ? 'Đầu phun' : 'Nozzle'}
+          <select value={req.nozzle} className="studio-btn mt-1.5 w-full rounded-lg p-2 text-[13px]"
+            onChange={e=>onUpdateReq({nozzle:e.target.value})}>
+            {['0.2','0.4','0.6','0.8'].map(n => <option key={n} value={n}>{Number(n).toLocaleString(lang)} mm</option>)}
+          </select>
+        </label>
+        <label>{t.brim} (mm)
+          <input type="number" min={0} step="0.5" placeholder="Auto" className="studio-btn mt-1.5 w-full rounded-lg p-2 text-[13px]"
+            value={req.brim_width_mm ?? ''} onChange={e=>{
+              const width = e.target.value === '' ? null : Math.max(0,e.target.valueAsNumber);
+              onUpdateReq({brim_width_mm:width,brim_override:width === null ? 'Auto' : width ? 'OuterOnly' : 'NoBrim'});
+            }} />
+        </label>
+      </div>}
 
       {/* Layer height segmented */}
       <div className="space-y-1.5">
@@ -326,18 +344,18 @@ export const PresetTab: React.FC<PresetTabProps> = ({
 
       {/* Install & Export Actions */}
       <div className="space-y-2.5 pt-1 border-t" style={{ borderColor: "var(--studio-border)" }}>
-        <ToggleSwitch
+        {!printPlate && <ToggleSwitch
           checked={includeFilament}
           onChange={setIncludeFilament}
           label={t.installWithFil}
           sublabel={includeFilament ? t.exportHint : undefined}
-        />
+        />}
         <div className="grid grid-cols-3 gap-2">
           <StudioButton
             variant="primary"
             className="col-span-2"
             disabled={blocked || !crealityInstalled}
-            onClick={() => onInstall(includeFilament)}
+            onClick={() => onInstall(!printPlate && includeFilament)}
           >
             <HardDriveDownload className="w-4 h-4" />
             {t.installBtn}

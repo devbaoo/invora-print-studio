@@ -1,9 +1,10 @@
 import { useCallback, useEffect, useRef, useState } from 'react';
 import { analyzeSplit, generatePreset } from './api';
 import { createSplitSession, matchesBasis, readLayout } from './splitSession';
+import { requiredMargin } from './plateLayout';
 import type { PowerSettings, PresetRequest, SplitAnalysisDto } from './types';
 
-type Settings = { result_id:number; req:PresetRequest; power:PowerSettings; smooth:boolean };
+type Settings = { result_id:number; plate_index:number; req:PresetRequest; power:PowerSettings; smooth:boolean };
 type Layout = { input:Settings; data?:SplitAnalysisDto; error?:string };
 
 /** Keep the source analysis and layout analysis independent, including in-flight edits. */
@@ -22,7 +23,10 @@ export function useLayoutProfile() {
   }, [session]);
   const select = (next:Settings) => {
     setActive(true);
-    setInput(prev => prev && prev.result_id === next.result_id && prev.smooth === next.smooth ? prev : next);
+    if (input && input.result_id === next.result_id && input.plate_index === next.plate_index && input.smooth === next.smooth) return;
+    session.invalidate();
+    cached.current = null;
+    setInput(next);
   };
   const update = (patch:Partial<Pick<Settings,'req'|'power'>>) => {
     session.invalidate();
@@ -35,13 +39,13 @@ export function useLayoutProfile() {
       try {
         const previous = cached.current;
         const data = await readLayout(session, input, async () => {
-          const { req, power, result_id, smooth } = input;
+          const { req, power, result_id, smooth, plate_index } = input;
           if (!previous?.data || !matchesBasis(previous.input, input)) {
             cached.current = null;
-            return analyzeSplit(result_id, req, power, smooth);
+            return analyzeSplit(result_id, req, power, smooth, plate_index);
           }
-          const [bundle, cost] = await generatePreset(req,power,result_id);
-          return {...previous.data, bundle, cost};
+          const [bundle, cost] = await generatePreset(req,power,result_id,plate_index);
+          return {...previous.data, bundle, cost, required_margin_mm:requiredMargin(req,bundle.effective,bundle.preset)};
         });
         if (data) {
           cached.current = {input, data};
@@ -55,5 +59,6 @@ export function useLayoutProfile() {
   }, [input, session]);
   const current = input && output?.input === input ? output : null;
   return { input, active:active && input !== null, select, update, clear, useSource:() => setActive(false),
+    current:session.current,
     data:current?.data, error:current?.error, busy:input !== null && !current };
 }

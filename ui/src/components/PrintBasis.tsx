@@ -6,6 +6,7 @@ import { SegmentedControl } from './StudioPrimitives';
 interface Props {
   lang: Lang;
   active: boolean;
+  plateLabel?: string;
   data?: SplitAnalysisDto;
   busy: boolean;
   error?: string;
@@ -13,11 +14,11 @@ interface Props {
   onSelect: (layout: boolean) => void;
 }
 
-export function PrintBasis({lang,active,data,busy,error,onRetry,onSelect}:Props) {
+export function PrintBasis({lang,active,data,busy,error,onRetry,onSelect,plateLabel}:Props) {
   const t = COPY[lang].preset;
   const fmt = (n:number) => n.toLocaleString(lang, { maximumFractionDigits:2 });
   return <section aria-label={t.basis} className="pb-3 mb-4 border-b space-y-2.5 text-[13px]" style={{borderColor:'var(--studio-border)'}}>
-    <SegmentedControl options={[{value:'original',label:t.original},{value:'split',label:t.layout}]}
+    <SegmentedControl options={[{value:'original',label:t.original},{value:'split',label:plateLabel ?? t.layout}]}
       value={active ? 'split' : 'original'} onChange={v => onSelect(v === 'split')}/>
     {active && (busy ? <p role="status">{t.estimating}</p> : error ? <div role="alert" style={{color:'var(--studio-err)'}}>
       <p>{error}</p><button type="button" className="studio-btn flex items-center gap-1 mt-1 p-1" onClick={onRetry}><RotateCcw size={14}/>{t.retry}</button>
@@ -28,7 +29,7 @@ export function PrintBasis({lang,active,data,busy,error,onRetry,onSelect}:Props)
       <div className="flex justify-between gap-2 tabular-nums"><span>{data.mesh_summary.bbox_mm.map(fmt).join(' × ')} mm</span>
         <strong>{formatVnd(data.cost.total_vnd)}</strong>
       </div>
-      <p className="text-xs" style={{color:'var(--studio-ink-secondary)'}}>{data.arranged && `${t.displayPose} `}{t.estimate}</p>
+      <p className="text-xs" style={{color:'var(--studio-ink-secondary)'}}>{data.arranged && !plateLabel && `${t.displayPose} `}{t.estimate}</p>
       <details>
         <summary className="cursor-pointer font-semibold">{t.contact}</summary>
         <dl className="space-y-1 pt-2 tabular-nums">

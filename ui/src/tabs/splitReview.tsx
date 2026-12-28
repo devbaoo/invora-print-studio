@@ -1,15 +1,19 @@
-import { ArrowLeft, Box, ChartColumn, ChevronDown, Download, ExternalLink, Eye, Focus, Scan } from 'lucide-react';
+import { ArrowLeft, Box, ChartColumn, ChevronDown, ChevronLeft, ChevronRight, Download, ExternalLink, Eye, Focus, HardDriveDownload, RotateCcw, Scan } from 'lucide-react';
 import { visibleJoint } from '../lib/studioGeometry';
-import { COPY } from '../lib/i18n';
+import { COPY, formatVnd } from '../lib/i18n';
 import { partName, splitCopy, splitNumber } from '../lib/splitCopy';
 import type { Lang, MultiSplitResponseDto, SplitReportDto } from '../lib/types';
 import { ToggleSwitch } from '../components/StudioPrimitives';
-import type { SplitTabProps } from './SplitTab';
+import type { PlateControls, SplitTabProps } from './SplitTab';
 import { IconButton, Visibility } from './splitControls';
 
 export function SplitReview(p: SplitTabProps & { result: MultiSplitResponseDto }) {
   const { result, lang, explodeMm, resultIsSurface: surface, selectedPartId, isolatedPart } = p;
-  const { preview_parts: parts, reports } = result;
+  const { preview_parts: parts, reports, plates = [] } = result;
+  const ui = plates.length ? p.plateUI : undefined;
+  const bed = ui?.bed ? plates[ui.index] : undefined;
+  const poses = new Map(bed?.placements.map(pose => [pose.part_index, pose]));
+  const shown = bed ? parts.filter(part => poses.has(part.part_index)) : parts;
   const t = splitCopy(lang);
   const s = COPY[lang].split;
   const names = new Map(parts.map(({part_index: id, name}) => [id, surface ? partName(name, lang) : name]));
@@ -22,41 +26,66 @@ export function SplitReview(p: SplitTabProps & { result: MultiSplitResponseDto }
   const reportIndex = report ? reports.indexOf(report) : -1;
   const joints = reports.reduce((n, r) => n + r.joints.length, 0);
   const warnings = [...new Set([...result.warnings, ...reports.flatMap(r => r.warnings)])];
-  const blocked = p.splitting || !p.canExport;
+  const blocked = p.splitting || !p.canExport || ui?.unsafe;
   return <>
     <div className="si-scroll">
       <section>
         <div className="si-segments">
-          <button aria-pressed={explodeMm === 0} onClick={() => p.onExplodeChange(0)}>{t.assembled}</button>
-          <button aria-pressed={explodeMm > 0} onClick={() => p.onExplodeChange(explodeMm || 18)}>{t.apart}</button>
+          <button aria-pressed={!bed && explodeMm === 0} onClick={() => p.onExplodeChange(0)}>{t.assembled}</button>
+          <button aria-pressed={!bed && explodeMm > 0} onClick={() => p.onExplodeChange(explodeMm || 18)}>{t.apart}</button>
+          {ui && <button aria-pressed={!!bed} onClick={() => ui.onChoose(ui.index)}>{t.bed}</button>}
         </div>
-        <label className="si-range">
+        {ui && <>
+          <div className="si-line">
+            <div>
+              <IconButton label={t.prevPlate} disabled={ui.index === 0 || p.splitting} onClick={() => ui.onChoose(ui.index - 1)}><ChevronLeft /></IconButton>
+              <strong aria-live="polite">{t.plate(ui.index + 1, plates.length)}</strong>
+              <IconButton label={t.nextPlate} disabled={ui.index === plates.length - 1 || p.splitting} onClick={() => ui.onChoose(ui.index + 1)}><ChevronRight /></IconButton>
+            </div>
+            <span>{t.parts(plates[ui.index].placements.length)}</span>
+          </div>
+          <div className="si-line"><strong>{t.quality}</strong>
+            <button className="si-button" disabled={p.splitting} onClick={ui.onOptimize}><RotateCcw />{p.splitting ? s.splitting : t.optimize}</button>
+          </div>
+        </>}
+        {!ui && <p>{p.params.arrange_plate ? t.legacyLayout : t.unarranged}</p>}
+        {!bed && <label className="si-range">
           <span className="si-line">{t.distance}<strong>{explodeMm} mm</strong></span>
           <input type="range" min={0} max={100} step={1} value={explodeMm} aria-valuetext={`${explodeMm} mm`}
             onChange={e => p.onExplodeChange(e.target.valueAsNumber)} />
-        </label>
+        </label>}
       </section>
+      {ui && <PlateSummary ui={ui} lang={lang} busy={p.analyzingResult} />}
       <section>
         <div className="si-line">
-          <h3>{t.parts(result.part_count)} <small>· {joints} {s.jointsPlaced}</small></h3>
+          <h3>{bed ? `${t.bed} ${ui!.index + 1}` : <>{t.parts(result.part_count)} <small>· {joints} {s.jointsPlaced}</small></>}</h3>
           <IconButton label={t.showAll} onClick={p.onShowAll} disabled={!p.hiddenPartIds.length && isolatedPart === null}><Eye /></IconButton>
         </div>
         <div className="si-list">
-          {parts.map(({ part_index: id, color_hex }) => {
+          {shown.map(({ part_index: id, color_hex }) => {
             const name = names.get(id)!;
+            const pose = poses.get(id);
             const solo = isolatedPart === id;
             const hidden = !visible.includes(id);
             return <div key={id} className="si-row" data-active={id === selectedPartId}>
               <button className="si-item" aria-pressed={id === selectedPartId} onClick={() => p.onSelectPart(id)}>
-                <Box style={{ color: color_hex ?? undefined }} /><span>{name}</span>
+                <Box style={{ color: color_hex ?? undefined }} /><span>{name}
+                  {pose && <small className={`si-reason${pose.caution ? ' si-warning' : ''}`}>
+                    {t.reasons[pose.reason]} · {Math.round(pose.score)}/100
+                    {pose.caution && <><br />{lang === 'vi' ? 'Kiểm tra độ vững' : 'Check stability'}</>}
+                    <br />{t.contact} {splitNumber(pose.contact_mm2,lang,1)} mm² · {t.overhang} {splitNumber(pose.overhang_mm2,lang,1)} mm²
+                  </small>}
+                </span>
               </button>
               <IconButton label={solo ? t.exitSolo : `${t.isolate} ${name}`} aria-pressed={solo} onClick={() => p.onIsolatePart(solo ? null : id)}><Focus /></IconButton>
               <Visibility lang={lang} name={name} hidden={hidden} toggle={() => p.onTogglePartVisibility(id)} />
             </div>;
           })}
         </div>
+        {bed && <p className={bed.placements.some(p => p.caution) ? 'si-warning' : ''}>{t.checkSupport}</p>}
       </section>
       <section>
+        {!bed && <>
         <div className="si-line">
           <h3>{t.joint}</h3>
           {surface && reports.length > 1 && <select className="si-connector" aria-label={t.joint} value={reportIndex}
@@ -91,26 +120,57 @@ export function SplitReview(p: SplitTabProps & { result: MultiSplitResponseDto }
           <summary>{report ? t.measured : s.verifyTitle}<ChevronDown /></summary>
           <Measurements reports={report ? [report] : reports} lang={lang} />
         </details>}
+        </>}
         <p className={result.all_watertight ? '' : 'si-warning'}>{result.all_watertight ? s.allWatertight : t.openMesh}</p>
         {warnings.map(w => <p key={w} className="si-warning">{w}</p>)}
+        {ui && <button className="si-button" disabled={blocked} onClick={p.onOpenSolidcraft}><ExternalLink />{s.openSolidcraft}</button>}
         {!surface && <ToggleSwitch label={s.exportSmooth} checked={p.exportSmooth} onChange={p.onChangeExportSmooth} />}
       </section>
+      {!!p.exportedPaths?.length && <details open>
+        <summary>{lang === 'vi' ? 'Tệp đã lưu' : 'Saved files'} ({p.exportedPaths.length})<ChevronDown /></summary>
+        {p.exportedPaths.map(path => <p key={path}>{path}</p>)}
+      </details>}
     </div>
     <footer>
-      {!p.canExport && <p role="alert">{t.blocked}</p>}
+      {ui?.unsafe && <p role="alert">{t.clearance}</p>}
+      {!p.canExport && !p.splitting && <p role="alert">{t.blocked}</p>}
+      {ui && plates.length > 1 && <p>{t.currentOnly(ui.index + 1)}</p>}
       <div className="si-actions si-review-actions">
         <button className="si-button" onClick={() => p.onToggleSplitView(false)}><ArrowLeft />{t.back}</button>
-        <button className="si-button" onClick={p.onAnalyzeResult} disabled={blocked || p.analyzingResult}
+        <button className="si-button" onClick={p.onAnalyzeResult} disabled={!p.canExport || p.analyzingResult}
           aria-busy={p.analyzingResult} title={t.analyzeHint}>
-          <ChartColumn />{p.analyzingResult ? t.analyzing : t.analyze}
+          <ChartColumn />{p.analyzingResult ? t.analyzing : ui ? t.editPreset : t.analyze}
         </button>
       </div>
       <div className="si-actions">
-        <button className="si-button" disabled={blocked} onClick={p.onOpenSolidcraft}><ExternalLink />{s.openSolidcraft}</button>
-        <button className="si-button si-primary" disabled={blocked} onClick={p.onExport3mf}><Download />{s.export3mf}</button>
+        {ui ? <button className="si-button" disabled={blocked || !ui.ready} onClick={ui.onWrite}>
+          <HardDriveDownload />{ui.installed ? t.install : t.saveJson}
+        </button> : <button className="si-button" disabled={blocked} onClick={p.onOpenSolidcraft}><ExternalLink />{s.openSolidcraft}</button>}
+        <button className="si-button si-primary" disabled={blocked} onClick={p.onExport3mf}><Download />{plates.length > 1 ? t.files(plates.length) : s.export3mf}</button>
       </div>
     </footer>
   </>;
+}
+
+function PlateSummary({ui,lang,busy}:{ui:PlateControls;lang:Lang;busy:boolean}) {
+  const t = splitCopy(lang);
+  const {data,req} = ui;
+  const eff = data?.bundle.effective;
+  return <section className="si-plate-summary" aria-live="polite" aria-busy={busy}>
+    <div className="si-line"><strong>{ui.material ?? req.material} · {Number(req.nozzle).toLocaleString(lang)} mm</strong>
+      <span>{t.estimate}</span>
+    </div>
+    {busy ? <p role="status">{t.analyzing}</p> : ui.error ? <p role="alert">{ui.error}</p> : data && eff && <>
+      <p>{eff.preset_name}</p>
+      <div className="si-line"><span>{eff.layer_height_mm} mm · {eff.wall_loops} {lang === 'vi' ? 'vách' : 'walls'} · {eff.infill_density_pct}%</span>
+        <span>Brim {eff.brim_type === 'no_brim' ? 0 : eff.brim_width_mm} mm</span></div>
+      <div className="si-line"><span>Support</span><span>{eff.support_mode}</span></div>
+      <div className="si-line"><span>{splitNumber(data.cost.print_hours,lang,1)} h · {splitNumber(data.cost.filament_g,lang,1)} g</span>
+        <strong>{formatVnd(data.cost.total_vnd)}</strong>
+      </div>
+      {data.bundle.validation?.valid === false && <p role="alert">{t.invalidPreset}</p>}
+    </>}
+  </section>;
 }
 
 function Measurements({ reports, lang }: { reports: SplitReportDto[]; lang: Lang }) {

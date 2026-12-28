@@ -3,7 +3,7 @@ import {
   RotateCcw, Scan, Sparkles, Spline, Trash2,
 } from 'lucide-react';
 import type {
-  CutSpecDto, Lang, MultiSplitResponseDto, SmallPatchPolicy, SplitRequestDto, ViewportTool,
+  CutSpecDto, Lang, MultiSplitResponseDto, PresetRequest, SmallPatchPolicy, SplitAnalysisDto, SplitRequestDto, ViewportTool,
 } from '../lib/types';
 import { COPY, formatNumber } from '../lib/i18n';
 import { seamName, seamPart, splitCopy, splitNumber } from '../lib/splitCopy';
@@ -16,7 +16,25 @@ import { PlaneEditor } from './splitPlane';
 import { SplitReview } from './splitReview';
 import './splitInspector.css';
 
+export interface PlateControls {
+  index:number;
+  bed:boolean;
+  ready:boolean;
+  installed:boolean;
+  unsafe:boolean;
+  error?:string;
+  req:PresetRequest;
+  data?:SplitAnalysisDto;
+  material?:string;
+  onChoose:(index:number) => void;
+  onOptimize:() => void;
+  onWrite:() => void;
+}
+
 export interface SplitTabProps {
+  plateUI?: PlateControls;
+  exportedPaths?: string[];
+  onResetBrims?: () => void;
   params: SplitRequestDto;
   cuts: CutSpecDto[];
   selectedCutId: number | null;
@@ -187,6 +205,9 @@ function SplitEditor(p: SplitTabProps) {
         {conflicts.length > 0 && <strong>{conflicts.map(c => `${seamName(c.label, lang)} #${c.id}`).join(' · ')}</strong>}
         <span>{p.splitError.message}</span>
       </div>}
+      {p.splitError && p.onResetBrims && <button className="si-button" disabled={blocked} onClick={p.onResetBrims}>
+        <RotateCcw />{lang === 'vi' ? 'Đặt lại brim rộng và thử lại' : 'Reset wide brims and retry'}
+      </button>}
       <button className="si-button si-primary" disabled={blocked} onClick={() => p.onRunMultiSplit()}>
         {p.splitting ? s.splitting : mode === 'surface' ? t.previewN(enabled + 1) : mode === 'legacy' ? s.runSplitN(enabled) : t.preview}<ArrowRight />
       </button>

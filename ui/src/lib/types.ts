@@ -327,6 +327,8 @@ export interface LoadModelResponse {
 }
 
 export interface SplitAnalysisDto {
+  plate_index: number;
+  required_margin_mm: number;
   result_id: number;
   analysis: AnalysisReport;
   mesh_summary: MeshSummaryDto;
@@ -438,7 +440,21 @@ export interface ColorSplitResponseDto {
   preview_parts: PreviewPartDto[];
 }
 
+export interface Placement {
+  part_index: number;
+  quat: [number, number, number, number];
+  translation: [number, number, number];
+  contact_mm2: number;
+  overhang_mm2: number;
+  score: number;
+  reason: 'stable' | 'flat' | 'joint' | 'support';
+  caution: boolean;
+}
+export interface PrintPlate { placements: Placement[]; margin_mm: number }
+export interface PlateOptions { margins: number[]; groups: number[] }
+
 export interface MultiSplitResponseDto {
+  plates?: PrintPlate[];
   result_id: number;
   /** Detached part indices in collision-free insertion order for surface seams. */
   assembly_order?: number[];

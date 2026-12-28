@@ -29,9 +29,9 @@ export function openInitialDocument(loads: ReturnType<typeof createSplitSession>
   };
 }
 
-type Basis = {result_id:number; smooth:boolean; req:{material:string; nozzle:string; archetype_override:string|null}};
+type Basis = {result_id:number; plate_index?:number; smooth:boolean; req:{material:string; nozzle:string; archetype_override:string|null}};
 export function matchesBasis(a: Basis, b: Basis) {
-  return a.result_id === b.result_id && a.smooth === b.smooth && a.req.material === b.req.material &&
+  return a.result_id === b.result_id && a.plate_index === b.plate_index && a.smooth === b.smooth && a.req.material === b.req.material &&
     a.req.nozzle === b.req.nozzle && a.req.archetype_override === b.req.archetype_override;
 }
 
@@ -102,13 +102,13 @@ export function inspectPair(ids: number[], pair: Owners) {
 }
 
 /** The job must still describe the current export geometry as well as the latest request. */
-export async function readLayout<T extends {result_id:number}>(
-  session: ReturnType<typeof createSplitSession>, layout: {result_id:number}, fetch:()=>Promise<T>,
+export async function readLayout<T extends {result_id:number; plate_index?:number}>(
+  session: ReturnType<typeof createSplitSession>, layout: {result_id:number; plate_index?:number}, fetch:()=>Promise<T>,
 ) {
   const current = session.start();
   try {
     const result = await fetch();
-    return current() && result.result_id === layout.result_id ? result : null;
+    return current() && result.result_id === layout.result_id && result.plate_index === layout.plate_index ? result : null;
   } catch (err) {
     if (current()) throw err;
     return null;

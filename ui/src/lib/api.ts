@@ -1,4 +1,5 @@
 import type { StrokeIntent } from './splitSession';
+import type { Destinations } from './plateLayout';
 import { Channel, invoke } from "@tauri-apps/api/core";
 import { open as openDialog, save as saveDialog } from "@tauri-apps/plugin-dialog";
 import type {
@@ -13,6 +14,7 @@ import type {
   LoadModelResponse,
   SplitAnalysisDto,
   MultiSplitResponseDto,
+  PlateOptions,
   PowerSettings,
   PresetRequest,
   PreviewPartDto,
@@ -66,6 +68,7 @@ let modelId = 0;
 let latestLoad = 0;
 let analysisId = 0;
 let analyzedResultId: number | null = null;
+let analyzedPlate = 0;
 const nextRevision = () => {
   analyzedResultId = null;
   return (revision = Math.max(Date.now() * 1000, revision + 1));
@@ -124,21 +127,22 @@ export async function loadModel(
   return result;
 }
 
-function presetTarget(resultId?: number | null) {
+function presetTarget(resultId?: number | null, plateIndex = 0) {
   if (resultId == null) return null;
-  if (resultId !== revision || resultId !== analyzedResultId) throw staleResult();
-  return { result_id: resultId, analysis_id: analysisId };
+  if (resultId !== revision || resultId !== analyzedResultId || plateIndex !== analyzedPlate) throw staleResult();
+  return { result_id: resultId, plate_index: plateIndex, analysis_id: analysisId };
 }
 
 export async function analyzeSplit(
-  resultId: number, req: PresetRequest, power: PowerSettings, smooth: boolean,
+  resultId: number, req: PresetRequest, power: PowerSettings, smooth: boolean, plateIndex = 0,
 ): Promise<SplitAnalysisDto> {
   if (resultId !== revision) throw staleResult();
   if (!isTauriRuntime()) requireDesktop();
   analyzedResultId = null;
-  const target = { result_id: resultId, analysis_id: ++analysisId };
+  const target = { result_id: resultId, plate_index: plateIndex, analysis_id: ++analysisId };
   const data = await invoke<SplitAnalysisDto>('analyze_split_cmd', { target, req, power, smooth });
-  if (target.analysis_id !== analysisId || data.result_id !== revision) throw staleResult();
+  if (target.analysis_id !== analysisId || data.result_id !== revision || data.plate_index !== plateIndex) throw staleResult();
+  analyzedPlate = plateIndex;
   analyzedResultId = resultId;
   return data;
 }
@@ -147,8 +151,9 @@ export async function generatePreset(
   req: PresetRequest,
   power: PowerSettings,
   resultId?: number | null,
+  plateIndex = 0,
 ): Promise<[GeneratedPresetBundle, CostBreakdown]> {
-  const target = presetTarget(resultId);
+  const target = presetTarget(resultId, plateIndex);
   if (!isTauriRuntime()) {
     const r = buildMockLoadResponse("Goku+bust.3mf");
     return [r.bundle!, r.cost];
@@ -164,8 +169,9 @@ export async function exportPreset(
   customPath: string | null,
   overwrite: boolean,
   resultId?: number | null,
+  plateIndex = 0,
 ): Promise<ActionOutcomeDto> {
-  const target = presetTarget(resultId);
+  const target = presetTarget(resultId, plateIndex);
   if (!isTauriRuntime()) {
     return { ok: true, message: "Demo mode: exported preset JSON.", paths: [] };
   }
@@ -183,8 +189,9 @@ export async function installPreset(
   includeFilament: boolean,
   overwrite: boolean,
   resultId?: number | null,
+  plateIndex = 0,
 ): Promise<ActionOutcomeDto> {
-  const target = presetTarget(resultId);
+  const target = presetTarget(resultId, plateIndex);
   if (!isTauriRuntime()) {
     return {
       ok: true,
@@ -258,6 +265,12 @@ export class SplitError extends Error {
 
   static from(error: unknown, lang: Lang): SplitError {
     const raw = error instanceof Error ? error.message : String(error);
+    if (raw.startsWith('PLATE_FIT:')) {
+      const detail = raw.slice('PLATE_FIT:'.length).trim();
+      return new SplitError(lang === 'vi'
+        ? `${detail} — Không đủ khoảng trống an toàn. Hãy tách nhỏ, chỉnh hướng hoặc giảm brim.`
+        : `${detail} — No safe placement. Split the part, change its orientation or reduce brim width.`, 'plate', []);
+    }
     if (raw.startsWith('No cut succeeded')) return new SplitError(lang === 'vi'
       ? 'Chưa tách được phần nào. Vẽ ngang vùng dày hơn để có chỗ đặt khớp.'
       : 'No parts were split. Draw across a thicker area to fit the joint.', 'split', []);
@@ -362,6 +375,7 @@ export async function splitMulti(
   cuts: CutSpecDto[],
   arrangePlate: boolean,
   lang: Lang = 'vi',
+  plateOptions?: PlateOptions,
 ): Promise<MultiSplitResponseDto> {
   const requestId = nextRevision();
   if (!isTauriRuntime()) {
@@ -406,9 +420,15 @@ export async function splitMulti(
       })),
     };
   }
-  const packet = await invoke<ArrayBuffer>("split_multi_cmd", { cuts, arrangePlate, requestId, modelId })
+  const packet = await invoke<ArrayBuffer>("split_multi_cmd", { cuts, arrangePlate, requestId, modelId, plateOptions })
     .catch(err => { throw SplitError.from(err, lang); });
   return currentSplit(previewPacket<MultiSplitResponseDto>(packet));
+}
+
+export async function splitDestinations(resultId:number, outPath:string|null, plateIndex:number): Promise<Destinations> {
+  if (resultId !== revision) throw staleResult();
+  if (!isTauriRuntime()) return {paths:[],existing:[]};
+  return invoke<Destinations>('split_destinations_cmd', {resultId,outPath,plateIndex});
 }
 
 export async function exportSplit(
@@ -416,6 +436,8 @@ export async function exportSplit(
   launchSolidcraft: boolean,
   smooth: boolean,
   resultId: number,
+  plateIndex = 0,
+  confirmedPaths: string[] = [],
 ): Promise<ActionOutcomeDto> {
   if (!resultId || resultId !== revision) throw staleResult();
   if (!isTauriRuntime()) {
@@ -427,7 +449,7 @@ export async function exportSplit(
       paths: [],
     };
   }
-  return invoke<ActionOutcomeDto>("export_split_cmd", { outPath, launchSolidcraft, smooth, resultId });
+  return invoke<ActionOutcomeDto>("export_split_cmd", { outPath, launchSolidcraft, smooth, resultId, plateIndex, overwrite:confirmedPaths.length > 0, confirmedPaths });
 }
 
 export async function computeCost(
@@ -435,8 +457,9 @@ export async function computeCost(
   power: PowerSettings,
   priceOverride: number | null,
   resultId?: number | null,
+  plateIndex = 0,
 ): Promise<CostBreakdown> {
-  const target = presetTarget(resultId);
+  const target = presetTarget(resultId, plateIndex);
   if (!isTauriRuntime()) {
     const watts = power.printer_watts;
     const rate =
