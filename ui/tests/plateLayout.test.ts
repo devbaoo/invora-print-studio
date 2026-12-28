@@ -163,3 +163,14 @@ test('quality seed removes tower and interface selections without changing sourc
   assert.equal(initialPlateRequest({...req,layer_height:'Lh012'}).layer_height,'Lh012');
   for (const nozzle of ['0.2','0.6','0.8']) assert.equal(nozzlePatch(nozzle,'Lh012').layer_height,'Auto');
 });
+
+test('the write receipt names the process to select without claiming it is already visible',async()=>{
+  const {presetReceipt}=await import('../src/lib/plateLayout.ts');
+  const name='0.12mm Vegeta Ultra Ego Angry Split @SPARKX i7 0.4 nozzle';
+  for(const lang of ['vi','en'] as const){
+    const msg=presetReceipt(name,lang);
+    assert.ok(msg.includes(name));
+    assert.match(msg,/Prepare → Process/);
+    assert.doesNotMatch(msg,/Preset installed|Đã cài|đã chọn/i);
+  }
+});

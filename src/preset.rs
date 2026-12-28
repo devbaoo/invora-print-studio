@@ -2059,6 +2059,11 @@ fn generate_with_stock_layer(
         raw.insert(k.trim().to_string(), v.trim().to_string());
     }
 
+    // SPARKX i7 Fine inherits speed smoothing, which Creality Print 7.3
+    // cannot load alongside arc fitting. Leave the parent alone if arcs are off.
+    if raw.get("enable_arc_fitting").is_some_and(|v| v == "1") {
+        raw.entry("smooth_speed_discontinuity_area".into()).or_insert_with(|| "0".into());
+    }
     add_print_notices(&mut notices, analysis, req, part_height_mm, &raw);
     let warnings = notices.iter().map(|n| n.en.clone()).collect();
 

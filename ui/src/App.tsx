@@ -3,7 +3,7 @@ import { createUpdater } from './lib/updater';
 import { PrintBasis } from './components/PrintBasis';
 import { useLayoutProfile } from './lib/useLayoutProfile';
 import { ask } from '@tauri-apps/plugin-dialog';
-import { initialPlateRequest, layerAllowed, needsRepack, plateMembers, plateOptions, promptDestinations, rememberPlate, requiredMargin, resetWideBrims, reviewVisibility, writePreset, type PlateProfile } from './lib/plateLayout';
+import { initialPlateRequest, layerAllowed, needsRepack, plateMembers, plateOptions, promptDestinations, presetReceipt, rememberPlate, requiredMargin, resetWideBrims, reviewVisibility, writePreset, type PlateProfile } from './lib/plateLayout';
 import { splitCopy } from './lib/splitCopy';
 import { CanvasTools, ShortcutSearch } from "./components/StudioChrome";
 import { strokeIntent, strokeGeometry, createSplitSession, canExport, cutMode, inspectPair, toggleHidden, sourceStroke, withSourceStroke, leavesDraft, openInitialDocument } from "./lib/splitSession";
@@ -294,12 +294,12 @@ export function App() {
     mutateCuts(prev => prev.map(c => c.id === id ? {...c, ...patch} : c));
   }, [mutateCuts]);
 
-  const pushToast = useCallback((tone: ToastItem["tone"], message: string) => {
+  const pushToast = useCallback((tone: ToastItem["tone"], message: string, duration = 4500) => {
     const id = toastSeq.current++;
     setToasts((prev) => [...prev.slice(-2), { id, tone, message }]);
     window.setTimeout(() => {
       setToasts((prev) => prev.filter((item) => item.id !== id));
-    }, 4500);
+    }, duration);
   }, []);
 
   const leavingDraft = useCallback((next: WorkflowTab | ViewportTool | 'open') => {
@@ -502,8 +502,14 @@ export function App() {
       paths => ask(`${lang === 'vi' ? 'Ghi đè preset đã có?' : 'Replace the existing preset?'}\n${paths}`, {kind:'warning'}),
       install ? 'install' : 'json');
       if (res && current()) {
-        const success = install ? `Preset installed. Restart Creality Print to see it.` : `Preset saved: ${res.paths[0] ?? path}`;
-        pushToast(res.ok ? 'ok' : 'err',res.ok && lang === 'en' && plate && data ? success : res.message);
+        const process = split ? data?.bundle : model?.bundle;
+        const name = process?.preset.name ?? process?.effective.preset_name;
+        if (res.ok && install && typeof name === 'string') {
+          pushToast('ok',presetReceipt(name,lang),12000);
+        } else {
+          const message = res.ok && !install && lang === 'en' ? `Preset saved: ${res.paths[0] ?? path}` : res.message;
+          pushToast(res.ok ? 'ok' : 'err', message);
+        }
       }
     } catch (err) {
       if (current()) pushToast('err',plateErrorMessage(err,lang));

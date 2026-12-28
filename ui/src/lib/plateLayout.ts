@@ -108,6 +108,13 @@ export async function promptDestinations({paths,existing}:Destinations, lang:Lan
   if (existing.length) message.push('',vi ? 'Ghi đè các tệp đã có?' : 'Replace these existing files?', ...existing);
   return await ask(message.join('\n')) ? existing.length > 0 : null;
 }
+// Writing a process to disk does not select it or prove that Creality loaded it.
+export function presetReceipt(name:string, lang:Lang) {
+  return lang === 'vi'
+    ? `Đã ghi preset “${name}”. Mở lại Creality Print, đăng nhập rồi vào Prepare → Process để chọn preset này.`
+    : `Saved “${name}”. Reopen Creality Print, sign in and select it under Prepare → Process.`;
+}
+
 export async function writePreset<T>(write:(overwrite:boolean, confirmedPaths?:string[])=>Promise<T>,
   current:()=>boolean, ask:Ask, kind:'install'|'json'='json') {
   if (!current()) return null;

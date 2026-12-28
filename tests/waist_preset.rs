@@ -152,3 +152,31 @@ fn layout_reanalysis_matches_the_same_3mf_after_reopen() {
         disk.recommendations.brim_mode
     );
 }
+
+#[test]
+fn creality_arc_fitting_cannot_inherit_incompatible_speed_smoothing() {
+    let mut req = PresetRequest::default();
+    let env = CrealityEnv::default();
+    let b = generate_process_preset(&req, None, &env).unwrap();
+    assert_eq!(b.preset["enable_arc_fitting"], "1");
+    assert_eq!(
+        b.preset
+            .get("smooth_speed_discontinuity_area")
+            .and_then(|v| v.as_str()),
+        Some("0")
+    );
+    assert!(b.validation.valid);
+    req.custom_overrides
+        .insert("smooth_speed_discontinuity_area".into(), "1".into());
+    assert!(
+        !generate_process_preset(&req, None, &env)
+            .unwrap()
+            .validation
+            .valid
+    );
+    req.custom_overrides
+        .insert("enable_arc_fitting".into(), "0".into());
+    let b = generate_process_preset(&req, None, &env).unwrap();
+    assert!(b.validation.valid);
+    assert_eq!(b.preset["smooth_speed_discontinuity_area"], "1");
+}

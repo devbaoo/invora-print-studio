@@ -957,9 +957,8 @@ fn install_preset_cmd(
     Ok(ActionOutcomeDto {
         ok: true,
         message: format!(
-            "Đã cài {} file preset vào Creality Print {}. Hãy khởi động lại Creality Print để thấy preset mới.",
-            paths.len(),
-            st.env.version_label
+            "Đã ghi preset “{}”. Mở lại Creality Print {}, đăng nhập rồi vào Prepare → Process để chọn preset này.",
+            bundle.effective.preset_name, st.env.version_label
         ),
         paths,
     })

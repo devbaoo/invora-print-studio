@@ -395,6 +395,12 @@ pub fn validate_preset(data: &Map<String, Value>) -> ValidationResult {
     }
 
     // 5. Surface quality & infill anti-pattern checks
+    if get_scalar_str(data, "enable_arc_fitting") == Some("1")
+        && get_scalar_str(data, "smooth_speed_discontinuity_area") == Some("1")
+    {
+        errors.push("Creality Print: disable smooth_speed_discontinuity_area when enable_arc_fitting is on.".into());
+    }
+
     if get_scalar_str(data, "wall_generator") == Some("arachne")
         && get_scalar_str(data, "detect_thin_wall") == Some("1")
     {
