@@ -284,6 +284,46 @@ fn compare(name: &str, source: &MultiSplitResult) {
     let plates = plan(source, BED, &vec![10.; source.parts.len()], &[]).unwrap();
     eprintln!("{name} {} plates planning {:?}, contact / overhang / height:contact ratio / outward joint Z [peg then socket]",plates.len(),now.elapsed());
     let mut ids = vec![];
+    // Exercise standards-based 3MF round trips on both the trophy shells and
+    // the more intricate figure. Never write into the input directory.
+    if let Some(folder) = std::env::var_os("INVORA_LAYOUT_OUT") {
+        for (index, plate) in plates.iter().enumerate() {
+            let path =
+                std::path::PathBuf::from(&folder).join(format!("{name}-{:02}.3mf", index + 1));
+            assert!(!path.exists());
+            let meshes = plate
+                .iter()
+                .map(|pose| posed(pose, source, 10., BED))
+                .collect::<Vec<_>>();
+            let refs = plate
+                .iter()
+                .zip(&meshes)
+                .map(|(pose, mesh)| (source.parts[pose.part_index].part.name.as_str(), mesh))
+                .collect::<Vec<_>>();
+            write_3mf(&path, &refs).unwrap();
+            let restored = load_parts(&path).unwrap();
+            assert_eq!(restored.len(), meshes.len());
+            for (part, expected) in restored.iter().zip(&meshes) {
+                assert!(part.mesh.is_watertight());
+                assert_eq!(part.mesh.t.len(), expected.t.len());
+                assert!(part.mesh.bbox().unwrap().0.z.abs() < 0.001);
+                assert!(part
+                    .mesh
+                    .t
+                    .iter()
+                    .flatten()
+                    .zip(expected.t.iter().flatten())
+                    .all(|(&actual, &before)| part.mesh.v[actual as usize]
+                        .distance(expected.v[before as usize])
+                        < 0.001));
+            }
+            eprintln!(
+                "Verified {} reloaded parts: {}",
+                restored.len(),
+                path.display()
+            );
+        }
+    }
     let mut before_total = [0.; 3];
     let mut after_total = [0.; 3];
     for p in plates.iter().flatten() {
