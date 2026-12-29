@@ -309,7 +309,7 @@ pub(crate) fn cut(mesh: &Mesh, origin: Vec3, normal: Vec3, joint: Option<&SplitP
             continue;
         }
         crossed = true;
-        let r = match cut_one(&sh, origin, n, joint, None) {
+        let r = match cut_shell(&sh, origin, n, joint, None, mesh) {
             Err(e) if joint.is_some() && e.starts_with("No room") => {
                 warnings.push("Skipped joint on small secondary shell".into());
                 cut_one(&sh, origin, n, None, None)?
@@ -334,6 +334,11 @@ pub(crate) fn cut(mesh: &Mesh, origin: Vec3, normal: Vec3, joint: Option<&SplitP
 }
 
 pub(crate) fn cut_one(mesh: &Mesh, origin: Vec3, n: Vec3, joint: Option<&SplitParams>, region: Option<(Vec3, f32)>) -> Result<CutResult, String> {
+    cut_shell(mesh, origin, n, joint, region, mesh)
+}
+
+// Clipping stays per shell, but a hidden cavity in another shell still limits socket depth.
+fn cut_shell(mesh: &Mesh, origin: Vec3, n: Vec3, joint: Option<&SplitParams>, region: Option<(Vec3, f32)>, body: &Mesh) -> Result<CutResult, String> {
     let mut m = mesh.clone();
     if !m.is_watertight() {
         m.weld(5e-4);
@@ -451,7 +456,7 @@ pub(crate) fn cut_one(mesh: &Mesh, origin: Vec3, n: Vec3, joint: Option<&SplitPa
                 // tips far smaller than the main section (collar flaps beside a neck) get no peg of their own
                 let big = (0..loops.len()).filter(|&l| depth[l].is_multiple_of(2)).map(|l| shoelace(&poly[l])).fold(0.0, f64::max);
                 let small = island_area < std::f64::consts::PI * (1.5 + p.min_wall as f64).powi(2) || island_area < 0.4 * big;
-                match if small { Err(String::new()) } else { place_joints(&m, origin, [u, w, n], &poly[o], &segs, p) } {
+                match if small { Err(String::new()) } else { place_joints(if p.joint.is_square() { body } else { &m }, origin, [u, w, n], &poly[o], &segs, p) } {
                     Ok(js) => js,
                     Err(_) => {
                         warnings.push("Skipped joint on small cap island".into());
@@ -491,7 +496,10 @@ pub(crate) fn cut_one(mesh: &Mesh, origin: Vec3, n: Vec3, joint: Option<&SplitPa
                 }
             }
             let tris = earcutr::earcut(&flat, &holes, 2).map_err(|e| format!("cap triangulation failed: {e:?}"))?;
-            for c in fix_t_junctions(&tris, &flat) {
+            let mut cap = fix_t_junctions(&tris, &flat);
+            // Paired square corner flats can align across a cap, leaving a zero-area ear.
+            if js.len() > 1 && js[0].kind.is_square() { crate::seam_seat::improve_diagonals(&flat, &mut cap); }
+            for c in cap {
                 let q = |k: usize| DVec2::new(flat[c[k] * 2], flat[c[k] * 2 + 1]);
                 let mut tri = [ids[c[0]], ids[c[1]], ids[c[2]]];
                 // Cap faces +n on A, -n on B; (u, w, n) is right-handed so CCW in (u, w) is +n.
@@ -1406,6 +1414,10 @@ pub(crate) fn split_with(mesh: &Mesh, params: &SplitParams, region: Option<(Vec3
         (radial, axial) = (params.radial_clear, params.axial_clear);
     }
     let cap_gap_mm = part_b.v.iter().map(|p| (*p - origin).dot(n).abs()).filter(|&d| d < 1e-3).fold(0.0, f32::max);
+    let (watertight_a, watertight_b) = (part_a.is_watertight(), part_b.is_watertight());
+    if params.joint.is_square() && !(watertight_a && watertight_b) {
+        return Err("Square joints require watertight parts".into());
+    }
     Ok(SplitResult {
         report: SplitReport {
             plane_origin: origin,
@@ -1413,8 +1425,8 @@ pub(crate) fn split_with(mesh: &Mesh, params: &SplitParams, region: Option<(Vec3
             cap_area_mm2: area as f32,
             min_wall_ok: true, // place_joints errors out rather than violate min_wall
             warnings,
-            watertight_a: part_a.is_watertight(),
-            watertight_b: part_b.is_watertight(),
+            watertight_a,
+            watertight_b,
             orig_volume_mm3,
             vol_a_mm3,
             vol_b_mm3,
@@ -1476,6 +1488,9 @@ pub fn split_parts(parts: &[PartMesh], params: &SplitParams) -> Result<(Vec<Part
         out.push(PartMesh { name: format!("{}_A", p.name), mesh: a });
         out.push(PartMesh { name: format!("{}_B", p.name), mesh: b });
         reports.push(r.report);
+    }
+    if params.joint.is_square() && out.iter().any(|part| !part.mesh.is_watertight()) {
+        return Err("Square joints require watertight parts".into());
     }
     Ok((out, reports))
 }
@@ -1547,7 +1562,11 @@ pub enum MultiCutItem {
 }
 
 pub fn split_contour_cut(mesh: &Mesh, contour: &ContourCut) -> Result<SplitResult, String> {
-    crate::contour_cut::run_contour_cut(mesh, contour)
+    let result = crate::contour_cut::run_contour_cut(mesh, contour)?;
+    if contour.spec.joint.is_square() && !(result.report.watertight_a && result.report.watertight_b) {
+        return Err("Square joints require watertight parts".into());
+    }
+    Ok(result)
 }
 
 /// A cut face on a fragment: outward normal, whether it carries a peg, and a point on its plane.
@@ -1657,6 +1676,7 @@ pub fn split_multi_ex(parts: &[PartMesh], items: &[MultiCutItem], arrange_plate:
     }
     let mut cur: Vec<Frag> = parts.iter().enumerate().map(|(i, p)| Frag { part: MultiSplitPart { part: p.clone(), explode_dir: Vec3::ZERO }, caps: vec![], src: i }).collect();
     let (mut reports, mut warnings) = (Vec::new(), Vec::new());
+    let mut square_guards = Vec::new();
     for item in items {
         let (c, allow_unjointed, contour) = match item {
             MultiCutItem::Plane { spec, allow_unjointed } => (spec, *allow_unjointed, None),
@@ -1756,6 +1776,13 @@ pub fn split_multi_ex(parts: &[PartMesh], items: &[MultiCutItem], arrange_plate:
                     if contour.is_none() && c.radius_mm.is_none() {
                         rehome_tips(&mut ma, &mut mb, c.origin, n);
                     }
+                    if let Some(r) = &report {
+                        for (site, j) in r.joints.iter().enumerate().filter(|(_,j)| j.kind.is_square()) {
+                            let socket = crate::seam_seat::JointSide::square(&ma, j, c, false)?;
+                            let peg = crate::seam_seat::JointSide::square(&mb, j, c, true)?;
+                            square_guards.push((fr.src, reports.len(), site, c.min_wall, socket, peg));
+                        }
+                    }
                     let name = |s: &str| format!("{}_{}{s}", p.part.name, c.id);
                     let has_joints = report.as_ref().is_some_and(|r| !r.joints.is_empty());
                     // parent caps stay on whichever side of the new plane they lie
@@ -1805,6 +1832,17 @@ pub fn split_multi_ex(parts: &[PartMesh], items: &[MultiCutItem], arrange_plate:
     }
     let mut keep = merged.iter().map(|&m| !m);
     cur.retain(|_| keep.next().unwrap_or(true));
+    // Recheck the final owners before arrangement, including contour cuts, moved
+    // fragments and subsequent cuts that fell back to plain unjointed caps.
+    for (src, report, site, required, socket, peg) in square_guards {
+        let owners = || cur.iter().filter(|f| f.src == src).map(|f| &f.part.part.mesh);
+        let r = &mut reports[report];
+        let j = &mut r.joints[site];
+        let a = socket.square_wall(owners(), j, r.plane_normal, required)?;
+        let b = peg.square_wall(owners(), j, -r.plane_normal, required)?;
+        j.wall_mm = j.wall_mm.min(a);
+        r.min_measured_wall_mm = r.min_measured_wall_mm.min(a).min(b);
+    }
     for f in &mut cur {
         // explode away from every cut face the part carries (opposite faces cancel)
         f.part.explode_dir = (-f.caps.iter().map(|c| c.n).sum::<Vec3>()).normalize_or_zero();
@@ -1841,6 +1879,13 @@ pub fn split_multi_ex(parts: &[PartMesh], items: &[MultiCutItem], arrange_plate:
         }
     }
     let all_watertight = reports.iter().all(|r| r.watertight_a && r.watertight_b) && out.iter().all(|p| p.part.mesh.is_watertight());
+    if !all_watertight && items.iter().any(|item| match item {
+        MultiCutItem::Plane { spec, .. } => spec.joint.is_square(),
+        MultiCutItem::Contour(c) => c.spec.joint.is_square(),
+        MultiCutItem::Seam(_) => false,
+    }) {
+        return Err("Square joints require watertight parts".into());
+    }
     Ok(MultiSplitResult { parts: out, reports, all_watertight, warnings, assembly_order: Vec::new(), joint_pairs: Vec::new() })
 }
 
@@ -2656,6 +2701,78 @@ mod tests {
                 assert!((depth(&pair.part_a) - depth(&pair.part_b) - 0.25).abs() < 1e-4);
             }
         }
+    }
+
+    #[test]
+    fn square_socket_checks_cavity_shell_below_the_cut() {
+        let mut m = boxm(Vec3::ZERO, Vec3::splat(60.));
+        let cavity = boxm(Vec3::splat(5.), Vec3::new(55., 55., 21.));
+        let offset = m.v.len() as u32;
+        m.v.extend(cavity.v);
+        m.t.extend(cavity.t.into_iter().map(|[a, b, c]| [a + offset, c + offset, b + offset]));
+        assert!(m.is_watertight());
+        let result = split_ok(&m, Vec3::splat(30.), Vec3::Z, JointKind::SquarePegAuto);
+        assert_eq!(result.report.joints.len(), 2);
+        for j in result.report.joints {
+            let wall = j.center_3d.z - j.depth_mm - 0.25 - 21.;
+            assert!(wall >= 1.6 && j.wall_mm <= wall + 1e-4, "actual={wall} reported={}", j.wall_mm);
+        }
+    }
+
+    #[test]
+    fn square_contour_is_protected_when_a_later_plane_cuts_the_body() {
+        let body = [PartMesh { name: "cube".into(), mesh: boxm(Vec3::ZERO, Vec3::splat(60.)) }];
+        let mut cc = circle_cut(Vec3::new(30., 30., 60.), 10.);
+        cc.spec.joint = JointKind::SquarePeg;
+        cc.spec.axial_clear = 0.25;
+        cc.spec.min_wall = 1.6;
+        let first = MultiCutItem::Contour(cc);
+        let run = |z| split_multi_ex(&body, &[first.clone(), MultiCutItem::Plane {
+            spec: CutSpec { min_wall: 40., ..spec(1, Vec3::new(30., 30., z), Vec3::Z, None) },
+            allow_unjointed: true,
+        }], false, [260.; 3]);
+        let safe = run(35.).unwrap();
+        assert_eq!(safe.parts.len(), 3);
+        let j = &safe.reports[0].joints[0];
+        let floor = j.center_3d.z - j.depth_mm - 0.25;
+        assert!(matches!(run(floor - 0.5), Err(e) if e.contains("earlier square")));
+    }
+
+    #[test]
+    fn square_multicut_rejects_old_floor_damage_even_with_unjointed_fallback() {
+        let body = [PartMesh { name: "cube".into(), mesh: boxm(Vec3::ZERO, Vec3::splat(60.)) }];
+        let plane = |id, z, wall| MultiCutItem::Plane {
+            spec: CutSpec { joint: JointKind::SquarePegAuto, min_wall: wall,
+                ..spec(id, Vec3::new(30., 30., z), Vec3::Z, None) },
+            allow_unjointed: true,
+        };
+        let run = |cuts: &[MultiCutItem]| split_multi_ex(&body, cuts, false, [260.; 3]);
+        let first = plane(0, 30., 1.6);
+        let one = run(std::slice::from_ref(&first)).unwrap();
+        assert_eq!(one.reports[0].joints.len(), 2);
+        for j in &one.reports[0].joints {
+            assert!((2. * j.radius_mm - 10.5).abs() < 1e-4);
+            assert!((j.depth_mm - 7.875).abs() < 1e-4);
+            let floor = j.center_3d.z - j.depth_mm - 0.25;
+            assert!((floor - 21.5 - 0.375).abs() < 1e-4);
+            assert!(one.parts[0].part.mesh.v.iter().any(|v| v.distance(j.center_3d.with_z(floor)) < 1e-4));
+        }
+        for (z, wall) in [(21.5, 1.6), (21.5, 40.), (24., 40.), (30.5, 40.)] {
+            let result = run(&[first.clone(), plane(1, z, wall)]);
+            assert!(matches!(result, Err(ref e) if e.contains("earlier square")),
+                "z={z} wall={wall}: {:?}", result.map(|r| (r.parts.len(), r.reports, r.warnings)));
+        }
+        let safe = run(&[first.clone(), plane(1, 18., 1.6), plane(2, 45., 1.6)]).unwrap();
+        assert_eq!((safe.parts.len(), safe.reports.len()), (4, 3));
+        assert!(safe.all_watertight);
+        for part in &safe.parts {
+            let mesh = &part.part.mesh;
+            for t in &mesh.t {
+                let [a,b,c] = t.map(|i| mesh.v[i as usize]);
+                assert!((b-a).cross(c-a).length() > 1e-6);
+            }
+        }
+        assert!((safe.reports[0].min_measured_wall_mm - 3.875).abs() < 1e-4);
     }
 
     #[test]

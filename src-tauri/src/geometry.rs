@@ -327,6 +327,12 @@ pub(super) fn prepare_with_options(
     if result.reports.is_empty() {
         return Err(format!("No cut succeeded: {}", result.warnings.join("; ")));
     }
+    let joints = JointSummary::from_reports(&result.reports);
+    if joints.square && (!result.all_watertight
+        || result.reports.iter().any(|r| !r.watertight_a || !r.watertight_b || !r.min_wall_ok)
+        || result.parts.iter().any(|p| !p.part.mesh.is_watertight())) {
+        return Err("Square joints require watertight parts and safe walls".into());
+    }
     let mut reports: Vec<_> = result.reports.iter().map(split_report_to_dto).collect();
     if surface {
         // In a rooted assembly tree each next part must have exactly one
@@ -390,7 +396,7 @@ pub(super) fn prepare_with_options(
         SplitOutput {
             plates,
             arranged: arrange_plate,
-            joints: JointSummary::from_reports(&result.reports),
+            joints,
             parts,
             colors: None,
             surface,

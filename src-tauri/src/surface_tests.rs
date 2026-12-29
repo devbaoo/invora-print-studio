@@ -121,6 +121,27 @@ fn cube() -> [PartMesh; 1] {
 }
 
 #[test]
+fn open_square_result_is_rejected_before_publication() {
+    let mut open = cube();
+    open[0].mesh.t.drain(2..4);
+    let params = SplitParams {
+        mode: SplitMode::ManualPlane { origin: Vec3::splat(30.), normal: Vec3::Z },
+        joint: JointKind::SquarePegAuto, arrange_plate: false, ..Default::default()
+    };
+    assert!(split_parts(&open, &params).is_err());
+    let plane = CutSpecDto {
+        joint: "square_auto".into(), origin: [30.; 3], stroke_kind: None, stroke: None,
+        closed_contour: false, allow_unjointed: true, ..seam()
+    };
+    let (_, items) = cut_items(vec![plane]).unwrap();
+    assert!(split_multi_ex(&open, &items, false, BED).is_err());
+    let mut bad = surface_result(1);
+    bad.reports[0].joints[0].kind = JointKind::SquarePeg;
+    bad.parts[1].part.mesh.t.pop();
+    assert!(prepare_multi(bad, false, false, 7).is_err());
+}
+
+#[test]
 fn square_plane_preview_preserves_fit_when_export_requests_smoothing() {
     for (mode, gap) in [("square_auto", 0.1425), ("square", 0.2)] {
         let plane = CutSpecDto {

@@ -166,3 +166,12 @@ test('editing the joint or clearance invalidates pending preview and layout tick
     assert.deepEqual(changed, {...seam, radial_clear: 0.15, ...patch});
   }
 });
+
+test('legacy square cuts require closed parts even when the result id is current', () => {
+  const report = {...result.reports[0], joints:[{...result.reports[0].joints[0],kind:'square_auto'}]};
+  const square = {...result, reports:[report]};
+  assert.equal(canExport(square, 0), true);
+  assert.equal(canExport({...square,all_watertight:false}, 0), false);
+  assert.equal(canExport({...square,reports:[{...report,watertight_b:false}]}, 0), false);
+  assert.equal(canExport({...result,all_watertight:false}, 0), true);
+});

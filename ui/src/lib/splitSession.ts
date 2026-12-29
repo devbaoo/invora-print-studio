@@ -74,7 +74,10 @@ export function strokeGeometry(spec: CutSpecDto, points: CutSpecDto['stroke'], n
 /** The bridge owns geometric checks. Never authorize an incomplete preview client-side. */
 export function canExport(result: MultiSplitResponseDto | null, seamCount: number) {
   if (!result || !Number.isSafeInteger(result.result_id) || result.result_id <= 0) return false;
-  if (!seamCount) return true;
+  if (!seamCount) {
+    const square = result.reports.some(r => r.joints.some(j => j.kind === 'square' || j.kind === 'square_auto'));
+    return !square || (result.all_watertight && result.reports.every(r => r.watertight_a && r.watertight_b && r.min_wall_ok));
+  }
   const ids = new Set(result.preview_parts.map(p => p.part_index));
   const order = result.assembly_order;
   if (!result.all_watertight || result.part_count !== seamCount + 1 || ids.size !== result.part_count ||

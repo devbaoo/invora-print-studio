@@ -379,7 +379,7 @@ fn annulus(mesh: &mut Mesh, outer: &[u32], xy: &[DVec2], inner: &[u32], hole: &[
 /// Ear clipping across a dense, curved rim produces nearly collinear ears.
 /// Flip interior edges only if both new faces are CCW and the smaller
 /// altitude improves. This preserves all boundary edges on both mates.
-fn improve_diagonals(xy: &[f64], tris: &mut [[usize;3]]) {
+pub(crate) fn improve_diagonals(xy: &[f64], tris: &mut [[usize;3]]) {
     let p = |i:usize| DVec2::new(xy[i*2],xy[i*2+1]);
     let quality = |[i,j,k]:[usize;3]| {
         let (a,b,c)=(p(i),p(j),p(k));
@@ -508,7 +508,7 @@ fn tri_dist2(p: DVec3, [a, b, c]: Tri) -> f64 {
 
 /// Save oriented world-space faces, not vertex IDs: every subsequent cut
 /// compacts the mesh and can move an entire joint side into the new part.
-struct JointSide {
+pub(crate) struct JointSide {
     faces: HashSet<[[u32; 3]; 3]>,
     shaft: Vec<Tri>,
     lo: glam::Vec3,
@@ -521,15 +521,46 @@ fn face_key(m: &Mesh, t: [u32; 3]) -> [[u32; 3]; 3] {
 
 impl JointSide {
     fn capture(m: &Mesh, start: usize, cap_len: usize) -> Self {
-        let keys = &m.t[start..];
+        Self::from_faces(m, &m.t[start..], tris(m, start + cap_len..m.t.len()).collect())
+    }
+
+    fn from_faces(m: &Mesh, keys: &[[u32; 3]], shaft: Vec<Tri>) -> Self {
         let faces = keys.iter().map(|&t| face_key(m, t)).collect();
-        let shaft = tris(m, start + cap_len..m.t.len()).collect();
         let first = m.v[keys[0][0] as usize];
         let (lo, hi) = keys.iter().fold((first, first), |(lo, hi), t| {
             let p = m.v[t[0] as usize];
             (lo.min(p), hi.max(p))
         });
         Self { faces, shaft, lo, hi }
+    }
+
+    /// Plane cuts interleave multiple shafts and caps. Capture the actual shaft
+    /// triangles within this site's envelope; never depend on vertex numbering.
+    pub(crate) fn square(m: &Mesh, site: &JointSite, spec: &CutSpec, peg: bool) -> Result<Self, String> {
+        let n = spec.normal.normalize();
+        let gap = site.kind.clearance_per_side(site.radius_mm as f64, spec.radial_clear as f64);
+        let radius = crate::splitter::square_reach(site.radius_mm as f64, gap) as f32 + 0.001;
+        let keys: Vec<_> = m.t.iter().copied().filter(|t| {
+            let pts = t.map(|i| m.v[i as usize] - site.center_3d);
+            pts.iter().all(|p| {
+                let z = p.dot(n);
+                z <= 0.001 && z >= -site.depth_mm - spec.axial_clear - 0.001 && (*p - n * z).length() <= radius
+            }) && pts.iter().any(|p| p.dot(n) < -0.001)
+        }).collect();
+        // Eight sides, one or two bands and an end fan. Ambiguous capture is unsafe.
+        let expected = if peg && spec.chamfer == 0. { 24 } else { 40 };
+        if keys.len() != expected {
+            return Err("Cannot verify all square joint faces".into());
+        }
+        let shaft = keys.iter().map(|t| t.map(|i| m.v[i as usize].as_dvec3())).collect();
+        Ok(Self::from_faces(m, &keys, shaft))
+    }
+
+    pub(crate) fn square_wall<'a>(&self, parts: impl Iterator<Item=&'a Mesh>, site: &JointSite, n: glam::Vec3, required: f32) -> Result<f32, String> {
+        let mut owners = parts.filter(|m| self.count(m) > 0);
+        let Some(owner) = owners.next() else { return Err("An earlier square joint was removed".into()); };
+        if owners.next().is_some() { return Err("An earlier square joint was split".into()); }
+        self.wall(owner, "square joint", required, Some((site.center_3d, n)))
     }
 
     // Reject most of a full-resolution body before hashing any coordinates.
@@ -542,10 +573,15 @@ impl JointSide {
         m.t.iter().filter(|&&t| self.near(m, t) && self.faces.contains(&face_key(m, t))).count()
     }
 
-    fn wall(&self, m: &Mesh, label: &str, required: f32) -> Result<f32, String> {
+    fn wall(&self, m: &Mesh, label: &str, required: f32, landing: Option<(glam::Vec3, glam::Vec3)>) -> Result<f32, String> {
         let mut missing = self.faces.clone();
         let skin = m.t.iter()
             .filter(|&&t| !self.near(m, t) || !missing.remove(&face_key(m, t)))
+            // Exclude only the outward-facing landing, not a new nearby back wall.
+            .filter(|&&t| !landing.is_some_and(|(o, outward)| {
+                let [a, b, c] = t.map(|i| m.v[i as usize] - o);
+                [a, b, c].iter().all(|p| p.dot(outward).abs() < 0.001) && (b - a).cross(c - a).dot(outward) > 0.
+            }))
             .map(|t| t.map(|i| m.v[i as usize].as_dvec3()));
         let wall = wall_distance(&self.shaft, skin) as f32;
         if !missing.is_empty() {
@@ -593,8 +629,8 @@ impl JointGuard {
     }
 
     pub(crate) fn recheck(&self, socket: &Mesh, peg: &Mesh, report: &mut SplitReport) -> Result<(), String> {
-        let socket_wall = self.socket.wall(socket, "socket", self.required)?;
-        let peg_wall = self.peg.wall(peg, "peg", self.required)?;
+        let socket_wall = self.socket.wall(socket, "socket", self.required, None)?;
+        let peg_wall = self.peg.wall(peg, "peg", self.required, None)?;
         report.min_measured_wall_mm = socket_wall.min(peg_wall);
         report.joints[0].wall_mm = socket_wall;
         Ok(())
