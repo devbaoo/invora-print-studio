@@ -44,6 +44,16 @@
 
 ## Calibration test
 
+### Square figure joints
+
+Run `cargo run --example figure_fit_gauge` to create `Invora-Fit-Test.3mf` in the current directory, or append `-- path/to/output.3mf` to choose the output. Print all four pieces upright as supplied, at **100% scale**, without supports. Use the same printer, nozzle, filament and settings you plan to use for the figure.
+
+From left to right: one shared peg, then sockets with **square (0.12 mm), hexagonal (0.15 mm) and round (0.20 mm)** outer bodies. The outside shape identifies each socket even off the plate. All holes are square. Gaps are **per side**; the 0.25 mm extra depth is below the peg, not between the mating faces.
+
+Let the parts cool. Try the round socket first, then the hexagon, then the square. Stop if the peg binds; do not force it or use tools. Choose the smallest gap that seats flush by hand without wobble. Enter that value as the manual clearance to reproduce it; Auto varies with peg width. The file checks nominal geometry, not printed fit or surface finish.
+
+### Other joints
+
 Clearances are printer-dependent. Split a small test model (e.g. a 30 mm cube) with each joint, print at your usual layer height, and check that parts seat by hand without tools and without wobble. Too tight: raise `--clearance` by 0.05 mm; too loose: lower it. Axial clearance has no CLI flag yet.
 
 ## Verification guarantees (`SplitReport`, Split tab pills, `--json`)
