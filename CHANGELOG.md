@@ -1,5 +1,11 @@
 # Changelog
 
+## 0.9.1 - Local waist cuts and upright heads
+
+- Combine a local plane picked on the model with surface seams in one preview and export. Keep the selected section flat and protect earlier joints. Full planes and painted patches remain separate.
+- Arrange detected heads neck-down with the crown up. Check contact and the supported collar before accepting a pose; never silently turn a detected head face-down to save support.
+- Recommend supports and a brim on the affected plate, and warn when the head cannot be supported safely. Check the sliced support preview before printing.
+
 ## 0.9.0 - Figure Fit and Smart Print Layout
 
 - Arrange split surface parts on one or more print plates and inspect the actual export poses. Generate and install matching Creality Process presets per plate.
