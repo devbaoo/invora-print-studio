@@ -626,7 +626,7 @@ fn waist_preset_matches_reopened_plate_and_uses_no_source_slicer_data() {
         loaded.file.clone_from(&direct.analysis.file);
         // Reopening the bare 3MF loses the source model's figure classification.
         let reopened_req = PresetRequest {
-            archetype_override: Some(invora_print_studio::Archetype::FigurineTrophy),
+            source_is_figure: Some(true),
             ..req.clone()
         };
         assert_eq!(direct.bundle.effective.layer_height_mm, "0.08");
@@ -937,6 +937,35 @@ fn installation_confirms_the_exact_companion_and_process_paths_before_writing() 
 }
 
 #[test]
+fn split_comb_source_does_not_disable_support_on_a_figure_shaped_plate() {
+    use invora_print_studio::Archetype;
+    let dir = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../tests/fixtures");
+    let source = analyze_3mf(&dir.join("comb_thin.3mf"), "PLA", 0.4, None).unwrap();
+    let plate = analyze_3mf(&dir.join("figurine_hair.3mf"), "PLA", 0.4, None).unwrap();
+    assert_eq!(source.classification.archetype, Archetype::CombThinTeeth);
+    assert_eq!(plate.classification.archetype, Archetype::FigurineTrophy);
+    assert!(plate.overhangs.needs_support);
+    let mut st = AppState {
+        analysis: Some(source),
+        env: CrealityEnv::default(),
+        ..Default::default()
+    };
+    st.geometry.start_load(1).unwrap();
+    st.geometry.finish_load(1).unwrap();
+    st.geometry.start_split(1, 42).unwrap();
+    st.geometry.publish(1, 42, split_cube_plates().1).unwrap();
+    let req = PresetRequest::default();
+    let target = AnalysisTarget { result_id: 42, analysis_id: 1, plate_index: 0 };
+    st.geometry.begin_analysis(target).unwrap();
+    st.geometry.finish_analysis(target, &req, &plate).unwrap();
+    let b = st.preset_for(&req, Some(target)).unwrap();
+    assert_eq!(b.preset["enable_support"], "1");
+    assert_eq!(b.effective.archetype, Archetype::FigurineTrophy);
+    assert_eq!(b.effective.layer_height_mm, "0.12");
+    assert_eq!(b.preset["support_interface_top_layers"], "3");
+}
+
+#[test]
 fn split_figure_keeps_its_finish_and_uses_actual_plate_metrics() {
     use invora_print_studio::{Archetype, LayerHeightChoice, SupportModeOverride};
     let path = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../tests/fixtures/figurine_hair.3mf");
@@ -963,6 +992,7 @@ fn split_figure_keeps_its_finish_and_uses_actual_plate_metrics() {
     assert_ne!(height, st.analysis.as_ref().unwrap().bbox_mm.z);
     let dto = finish_analysis(&mut st, target, &req, &PowerSettings::default(), data).unwrap();
     let b = dto.bundle;
+    assert_eq!(b.effective.archetype, dto.analysis.classification.archetype);
     assert_eq!(b.effective.layer_height_mm, "0.08");
     assert_eq!(b.effective.part_height_mm, height);
     assert_eq!(b.effective.infill_pattern, "gyroid");

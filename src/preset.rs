@@ -315,6 +315,9 @@ pub struct PresetRequest {
     pub material: Material,
     pub layer_height: LayerHeightChoice,
     pub archetype_override: Option<Archetype>,
+    /// Split-only finish intent. Never use the source's geometry for plate support.
+    #[serde(skip)]
+    pub source_is_figure: Option<bool>,
     pub orientation_mode: OrientationMode,
     pub support_mode: SupportModeOverride,
     pub support_on_build_plate_only: Option<bool>,
@@ -339,13 +342,16 @@ pub struct PresetRequest {
 
 impl PresetRequest {
     /// Only the standard PLA process and stock i7 0.4 mm nozzle are tuned for this finish.
-    pub fn auto_figure_finish(&self, analysis: Option<&AnalysisReport>) -> bool {
-        self.layer_height == LayerHeightChoice::Auto
+    fn auto_figure_finish(&self, analysis: Option<&AnalysisReport>) -> bool {
+        let figure = self.archetype_override
+            .map(|kind| kind == Archetype::FigurineTrophy)
+            .or(self.source_is_figure)
+            .unwrap_or_else(|| analysis.is_some_and(|a| a.classification.archetype == Archetype::FigurineTrophy));
+        figure
+            && self.layer_height == LayerHeightChoice::Auto
             && self.printer == "SPARKX i7"
             && self.nozzle == "0.4"
             && self.material.process_class() == "PLA"
-            && self.archetype_override.or_else(|| analysis.map(|a| a.classification.archetype))
-                == Some(Archetype::FigurineTrophy)
     }
 }
 
@@ -358,6 +364,7 @@ impl Default for PresetRequest {
             material: Material::EnderPla,
             layer_height: LayerHeightChoice::Auto,
             archetype_override: None,
+            source_is_figure: None,
             orientation_mode: OrientationMode::Auto,
             support_mode: SupportModeOverride::Auto,
             support_on_build_plate_only: None,
