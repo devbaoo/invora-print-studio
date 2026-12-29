@@ -44,10 +44,14 @@ export function editFit<T>(previous: T, update: (value:T) => T, invalidate: () =
 
 export function cutMode(cuts: CutSpecDto[]) {
   const enabled = cuts.filter(c => c.enabled);
-  const seams = enabled.filter(c => c.stroke_kind === 'seam');
   if (!enabled.length) return 'empty';
-  if (!seams.length) return 'legacy';
-  return seams.length === enabled.length ? 'surface' : 'mixed';
+  if (!enabled.some(c => c.stroke_kind === 'seam')) return 'legacy';
+  // A local pick can isolate one jointed loop. Full planes and patches cannot guarantee that.
+  return enabled.every(c => c.stroke_kind === 'seam' || (
+    c.stroke_kind == null && !c.closed_contour && !c.stroke?.length && !c.stroke_normals?.length &&
+    c.radius_mm != null && Number.isFinite(c.radius_mm) && c.radius_mm > 0 &&
+    !c.allow_unjointed && c.joint !== 'dovetail'
+  )) ? 'surface' : 'mixed';
 }
 
 export type StrokeIntent = 'complete' | 'exact' | 'auto' | 'legacy';

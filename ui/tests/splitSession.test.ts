@@ -109,6 +109,17 @@ test('late preview and delayed Save As cannot publish after a new edit or newer 
   assert.equal(saving(), false);
 });
 
+test('the whole enabled assembly including local picked planes counts for preview and export', () => {
+  const local = {...plane, radius_mm:28};
+  assert.equal(cutMode([seam,local]), 'surface');
+  assert.equal(cutMode([local,seam]), 'surface');
+  assert.equal(cutMode([local,{...seam,enabled:false}]), 'legacy');
+  for (const patch of [{radius_mm:0},{radius_mm:Infinity},{stroke_kind:'patch' as const},
+    {joint:'dovetail' as const},{allow_unjointed:true},{closed_contour:true},{stroke:seam.stroke}]) {
+    assert.equal(cutMode([seam,{...local,...patch}]), 'mixed');
+  }
+});
+
 test('disabled cuts are excluded; never mix surface and legacy operations', () => {
   assert.equal(cutMode([seam, plane]), 'mixed');
   assert.equal(cutMode([seam, {...plane,enabled:false}]), 'surface');

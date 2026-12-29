@@ -185,7 +185,7 @@ export function App() {
   const joints = useMemo(() => splitResult?.reports.flatMap(r => r.joints) ?? [], [splitResult]);
   const exportSmooth = smoothRequested && !joints.some(j => j.kind === 'square' || j.kind === 'square_auto');
   const exportReady = !splitting && !loading && !draftActive && canExport(splitResult,
-    resultIsSurface ? cutSpecs.filter(c => c.enabled && c.stroke_kind === 'seam').length : 0);
+    resultIsSurface ? cutSpecs.filter(c => c.enabled).length : 0);
 
   const profileTab = activeTab === 'analyze' || activeTab === 'preset' || activeTab === 'cost';
   const pt = splitCopy(lang);
@@ -525,7 +525,9 @@ export function App() {
       const halfY = Math.max((bmax[1] - bmin[1]) / 2, 1);
       const dx = Math.abs(p[0] - (bmin[0] + bmax[0]) / 2);
       const dy = Math.abs(p[1] - (bmin[1] + bmax[1]) / 2);
-      const lateral = dx > halfX * 0.45 || dy > halfY * 0.45;
+      // In a seam assembly a tap is normally a horizontal waist cut, even on a projecting belt.
+      const withSeams = cutsRef.current.some(c => c.enabled && c.stroke_kind === 'seam');
+      const lateral = !withSeams && (dx > halfX * 0.45 || dy > halfY * 0.45);
       // Cut across the limb: normal along the dominant lateral offset (surface normal as tiebreak).
       let axis: [number, number, number] = [0, 0, 1];
       if (lateral) {
@@ -692,7 +694,7 @@ export function App() {
     if (!model || draftActive || splitting) return;
     const mode = cutMode(cutSpecs);
     if (!byColor && mode === 'empty') return;
-    if (!byColor && mode === 'mixed') { pushToast('err', t.workspace.mixed); return; }
+    if (!byColor && mode === 'mixed') { pushToast('err', pt.mixed); return; }
     const surface = !byColor && mode === 'surface';
     const cuts = cutSpecs.filter(c => c.enabled).map(c => ({
       ...c, radial_clear: splitParams.radial_clear, axial_clear: splitParams.axial_clear,

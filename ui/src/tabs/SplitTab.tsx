@@ -169,7 +169,7 @@ function SplitEditor(p: SplitTabProps) {
             <option value="square">{s.square} · {t.manualFit}</option>
             <option value="keyed">{s.keyed}</option>
             <option value="tapered">{s.tapered}</option>
-            {!surface && <option value="dovetail">{s.dovetail}</option>}
+            {!surface && mode !== 'surface' && <option value="dovetail">{s.dovetail}</option>}
           </select>
         </label>}
         {selected?.joint === 'square_auto' ? <p>{t.fitRange}</p> :

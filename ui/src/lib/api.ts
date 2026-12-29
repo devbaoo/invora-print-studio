@@ -266,6 +266,9 @@ export function plateErrorMessage(error:unknown, lang:Lang) {
   const raw = error instanceof Error ? error.message : String(error);
   if (!raw.startsWith('PLATE_FIT:')) return raw;
   const detail = raw.slice('PLATE_FIT:'.length).trim();
+  if (detail === 'unsafe_head') return lang === 'vi'
+    ? 'Không thể dựng đầu an toàn với cổ hướng xuống. Chỉnh đường cắt cổ hoặc tắt xếp bàn để tự đặt hướng trong phần mềm cắt lớp.'
+    : 'The head cannot stand safely neck-down. Adjust the neck cut or turn off arrangement to orient it in your slicer.';
   if (detail === 'Invalid layer height for nozzle') return lang === 'vi'
     ? 'Chọn Auto hoặc chiều cao lớp không quá 80% đường kính đầu phun.'
     : 'Choose Auto or a layer height no greater than 80% of the nozzle diameter.';
@@ -309,6 +312,9 @@ export class SplitError extends Error {
       return new SplitError(lang === 'vi' && Object.hasOwn(vi, raw) ? vi[raw] : raw, 'split', []);
     }
     const ids = match[1] ? match[1].split(',').map(Number) : [];
+    if (raw.includes(':loop:Local plane')) return new SplitError(lang === 'vi'
+      ? 'Chưa xác định được một vòng cắt duy nhất. Dời tâm mặt phẳng hoặc chỉnh bán kính ở vùng muốn cắt.'
+      : 'No unique local section found. Move the plane origin or adjust its radius around the desired cut.', 'loop', ids);
     if (raw.includes('Stroke is ambiguous')) return new SplitError(lang === 'vi'
       ? 'Có nhiều vòng gần nét vẽ. Xoay mô hình để chỉ vẽ trên phần muốn tách.'
       : 'Several loops match this stroke. Rotate the model and draw only on the intended part.', 'loop', ids);

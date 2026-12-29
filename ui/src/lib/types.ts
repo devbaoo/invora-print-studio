@@ -448,7 +448,7 @@ export interface Placement {
   contact_mm2: number;
   overhang_mm2: number;
   score: number;
-  reason: 'stable' | 'flat' | 'joint' | 'support';
+  reason: 'stable' | 'flat' | 'joint' | 'support' | 'neck';
   caution: boolean;
 }
 export interface PrintPlate { placements: Placement[]; margin_mm: number }

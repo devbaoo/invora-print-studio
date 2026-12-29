@@ -40,7 +40,7 @@ export function splitCopy(lang: Lang) {
     draw: vi ? 'Vẽ đường' : 'Draw seam',
     empty: vi ? 'Tìm đường cắt theo bề mặt hoặc tự vẽ trên mô hình.' : 'Find seams automatically or draw one on the model.',
     drawing: vi ? 'Kéo một hoặc nhiều nét quanh khớp: được xoay mô hình, nhấc chuột hoặc vẽ ngược chiều giữa các nét. Chọn Thêm đường cắt để tự căn chỉnh và khép vòng. Muốn vẽ chính xác, đặt ít nhất 4 điểm rồi bấm lại điểm đầu.' : 'Drag one or more strokes around the joint. Rotate the model, lift the mouse or draw in either direction between strokes. Choose Add cut to align and close the loop automatically. For precise placement, click at least 4 points and click the first again.',
-    mixed: vi ? 'Mặt phẳng và mảng không cắt chung với đường bề mặt. Chọn đường không dùng rồi bỏ chọn “Dùng đường này”.' : 'Planes and patches cannot run with seams. Select the unused cut and uncheck “Include this cut”.',
+    mixed: vi ? 'Để cắt cùng đường bề mặt, chạm vào mô hình để tạo mặt phẳng cục bộ có bán kính. Tắt mặt phẳng toàn phần, mảng vẽ hoặc khớp đuôi én.' : 'Tap the model to add a local plane with a radius alongside surface seams. Disable full planes, painted cuts or dovetails.',
     count: (n: number, surface: boolean) => vi ? `${n} đường ${surface ? 'theo bề mặt' : 'cắt'}` : `${n} ${surface ? 'surface seam' : 'cut'}${n === 1 ? '' : 's'}`,
     hide: vi ? 'Ẩn' : 'Hide', show: vi ? 'Hiện' : 'Show',
     showAll: vi ? 'Hiện tất cả' : 'Show all',
@@ -79,8 +79,9 @@ export function splitCopy(lang: Lang) {
     resetProfiles: vi ? 'Đường cắt đã thay đổi. Hãy kiểm tra lại preset từng bàn.' : 'Cuts changed. Review each plate’s preset again.',
     legacyLayout: vi ? 'Xếp theo kích thước, chưa tối ưu hướng khớp.' : 'Arranged by size, not optimized for joint orientation.',
     unarranged: vi ? 'Xuất ở tư thế lắp ráp, không xếp bàn.' : 'Exports in assembly position, without bed placement.',
-    reasons: vi ? {stable:'Đế vững',flat:'Mặt phẳng áp bàn',joint:'Bảo vệ khớp',support:'Giảm support'}
-      : {stable:'Stable base',flat:'Flat face on bed',joint:'Protects joint',support:'Less support'},
+    reasons: vi ? {neck:'Cổ xuống, tóc lên',stable:'Đế vững',flat:'Mặt phẳng áp bàn',joint:'Bảo vệ khớp',support:'Giảm support'}
+      : {neck:'Neck down, crown up',stable:'Stable base',flat:'Flat face on bed',joint:'Protects joint',support:'Less support'},
+    neckSupport: vi ? 'Cần support quanh cổ. Kiểm tra dưới cằm và tránh để support chạm mặt.' : 'Support the neck. Check under the chin and keep supports off the face.',
     checkSupport: vi ? 'Kiểm tra độ bám và support trong phần mềm cắt lớp.' : 'Check adhesion and supports in the slicer.',
     overhang: vi ? 'Vùng nhô' : 'Overhang',
     contact: vi ? 'Bám bàn' : 'Contact',

@@ -84,7 +84,9 @@ export function SplitReview(p: SplitTabProps & { result: MultiSplitResponseDto }
             </div>;
           })}
         </div>
-        {bed && <p className={bed.placements.some(p => p.caution) ? 'si-warning' : ''}>{t.checkSupport}</p>}
+        {bed && <p className={bed.placements.some(p => p.caution) ? 'si-warning' : ''}>
+          {bed.placements.some(p => p.reason === 'neck') ? t.neckSupport : t.checkSupport}
+        </p>}
       </section>
       <section>
         {!bed && <>

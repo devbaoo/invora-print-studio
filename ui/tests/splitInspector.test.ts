@@ -98,6 +98,19 @@ test('separate strokes reach the native completion command unmerged; single stro
   assert.equal(calls[1][1].strokes, undefined);
 });
 
+test('a picked waist plane keeps its transform controls and previews with the neck and both shoulders', async () => {
+  const waist = { ...plane, id: 6, radius_mm: 28, origin: [140,127.8,125], joint: 'square_auto' };
+  const cuts = [seam, {...seam,id:8,label:'Right shoulder'}, {...seam,id:9,label:'Left shoulder'}, waist];
+  const html = render({cuts, selectedCutId:6});
+  assert.match(text(html), /Hướng mặt cắt.*Xem trước 5 phần/);
+  assert.doesNotMatch(text(html), /Đuôi én|không cắt chung/);
+  assert.ok(html.split('<button').some(b => /Xem trước 5 phần/.test(b) && !/disabled/.test(b)));
+  const { SplitError } = await vite.ssrLoadModule('/src/lib/api.ts');
+  const err = SplitError.from('seam:6:loop:Local plane ambiguous', 'vi');
+  assert.deepEqual(err.cutIds, [6]);
+  assert.match(err.message, /bán kính/);
+});
+
 test('a mixed or unfinished plan cannot run a preview', () => {
   for (const html of [render({ cuts: [seam, plane] }), render({ draftActive: true })]) {
     assert.ok(html.split('<button').some(button => /disabled/.test(button) && /Xem trước/.test(button)));
@@ -217,6 +230,14 @@ const arranged = { ...result, plates: [1,0].map(part_index=>({ margin_mm:10, pla
 }] })) };
 const plateUI = {index:1, bed:true, installed:true, req:{material:'Pla',nozzle:'0.4'}, ready:true,
   data:{bundle:{effective:{preset_name:'SPARKX Ban 02',layer_height_mm:'0.12',wall_loops:4,infill_density_pct:15,brim_width_mm:5, support_mode:'Tree'}},cost:{total_vnd:3000,print_hours:1.2,filament_g:11}}};
+
+test('upright heads ask for neck support and unsafe placement does not suggest reducing the brim', async () => {
+  const bed = {...arranged, plates:[{margin_mm:10, placements:[{...arranged.plates[0].placements[0],reason:'neck'}]}]};
+  const html = render({showSplit:true,result:bed,plateUI:{...plateUI,index:0}});
+  assert.match(text(html), /Cổ xuống.*support.*cổ/i);
+  const { SplitError } = await vite.ssrLoadModule('/src/lib/api.ts');
+  assert.match(SplitError.from('PLATE_FIT: unsafe_head','vi').message,/đầu.*cổ/i);
+});
 
 test('bed review replaces exploded assembly, shows only current plate and distinguishes all-file export', () => {
   const props = {showSplit:true, result:arranged, plateUI};
