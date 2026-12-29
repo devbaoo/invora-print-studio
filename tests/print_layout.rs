@@ -64,7 +64,7 @@ fn posed(
     assert!(p.contact_mm2 > 0. && p.overhang_mm2 >= 0. && (0.0..=100.).contains(&p.score));
     assert!(matches!(
         p.reason.as_str(),
-        "stable" | "flat" | "joint" | "support"
+        "stable" | "flat" | "joint" | "support" | "neck"
     ));
     mesh
 }
@@ -270,7 +270,11 @@ fn favors_an_upward_socket_over_a_broader_bed_contact() {
     r.parts[socket].part.mesh = body;
     let bed = [100., 100., 16.];
     let plates = plan(&r, bed, &[], &[]).unwrap();
-    let p = plates.iter().flatten().find(|p| p.part_index == socket).unwrap();
+    let p = plates
+        .iter()
+        .flatten()
+        .find(|p| p.part_index == socket)
+        .unwrap();
     posed(p, &r, 8., bed);
     assert!((Quat::from_array(p.quat) * Vec3::NEG_Z).z > 0.99);
     assert!((p.contact_mm2 - 256.).abs() < 0.01);
@@ -336,6 +340,110 @@ fn a_two_ended_post_cannot_stand_only_on_pegs() {
     assert!(plan(&r, BED, &[], &[]).is_err());
 }
 
+fn neck_split() -> MultiSplitResult {
+    let input = [PartMesh {
+        name: "figure".into(),
+        mesh: block(24., 24., 100.),
+    }];
+    let points =
+        [(-12., -12.), (12., -12.), (12., 12.), (-12., 12.)].map(|(x, y)| Vec3::new(x, y, 10.));
+    let mut seam = surface_seam_from_points(&input, &points).unwrap();
+    seam.spec.label = "Neck".into();
+    split_multi_ex(&input, &[MultiCutItem::Seam(seam)], false, BED).unwrap()
+}
+
+fn check_upright_head(source: &MultiSplitResult, plates: &[Vec<print_layout::Placement>]) {
+    let p = plates
+        .iter()
+        .flatten()
+        .find(|p| source.parts[p.part_index].part.name == "Head")
+        .unwrap();
+    let q = Quat::from_array(p.quat);
+    let (_, report) = source
+        .joint_pairs
+        .iter()
+        .zip(&source.reports)
+        .find(|(pair, _)| pair.peg_part == p.part_index)
+        .unwrap();
+    let mesh = posed(p, source, 10., BED);
+    assert!((q * Vec3::Z).z >= 0.94, "head tipped sideways: {p:?}");
+    assert!((q * report.plane_normal).z > 0.999);
+    assert!(p.caution && p.reason == "neck");
+    let seat = q * report.joints[0].center_3d + Vec3::from(p.translation);
+    assert!((seat.z - report.interlock_depth_mm).abs() < 0.001);
+    // Only a flat peg tip touches the bed; support under the neck is not adhesion.
+    let reach = report.joints[0].radius_mm * std::f32::consts::SQRT_2;
+    assert!(mesh
+        .v
+        .iter()
+        .filter(|v| v.z <= 0.2)
+        .all(|v| { v.truncate().distance(seat.truncate()) <= reach + 0.001 }));
+    let mut tip_area = 0.;
+    for t in &mesh.t {
+        let tri = t.map(|i| mesh.v[i as usize]);
+        if tri.iter().all(|v| v.z.abs() < 0.001) {
+            let [a, b, c] = tri;
+            tip_area += (b - a).cross(c - a).length() * 0.5;
+        }
+    }
+    assert!(tip_area > 1. && (p.contact_mm2 - tip_area).abs() < 0.01);
+}
+
+#[test]
+fn head_uses_neck_support_but_identical_generic_peg_does_not() {
+    let mut r = neck_split();
+    // A different cut order can change the head's index.
+    r.parts.swap(0, 1);
+    let pair = &mut r.joint_pairs[0];
+    std::mem::swap(&mut pair.peg_part, &mut pair.socket_part);
+    let plates = plan(&r, BED, &[10.; 2], &[]).unwrap();
+    check_upright_head(&r, &plates);
+    let head = r.joint_pairs[0].peg_part;
+    r.parts[head].part.name = "Arm".into();
+    let plates = plan(&r, BED, &[10.; 2], &[]).unwrap();
+    let p = plates
+        .iter()
+        .flatten()
+        .find(|p| p.part_index == head)
+        .unwrap();
+    assert_ne!(p.reason, "neck");
+    assert!((Quat::from_array(p.quat) * Vec3::Z).z < 0.94);
+}
+
+#[test]
+fn head_requires_mass_to_be_above_the_supported_collar() {
+    let mut r = neck_split();
+    let head = r.joint_pairs[0].peg_part;
+    // Shear only the crown. The peg and supportable neck stay unchanged.
+    for v in &mut r.parts[head].part.mesh.v {
+        v.x += (v.z - 10.).max(0.);
+    }
+    assert_eq!(
+        plan(&r, BED, &[], &[]).unwrap_err(),
+        "PLATE_FIT: unsafe_head"
+    );
+}
+
+#[test]
+fn head_refuses_sideways_fallback_and_point_contact() {
+    let mut r = neck_split();
+    assert_eq!(
+        plan(&r, [260., 260., 30.], &[], &[]).unwrap_err(),
+        "PLATE_FIT: unsafe_head"
+    );
+    let head = r.joint_pairs[0].peg_part;
+    let mesh = &mut r.parts[head].part.mesh;
+    mesh.v
+        .iter_mut()
+        .min_by(|a, b| a.z.total_cmp(&b.z))
+        .unwrap()
+        .z -= 0.1;
+    assert_eq!(
+        plan(&r, BED, &[], &[]).unwrap_err(),
+        "PLATE_FIT: unsafe_head"
+    );
+}
+
 // Independent, fixed-threshold checks shared by both generations of poses.
 // Use the preset analyzer's 0.30 mm centroid band and 45 degree support rule.
 fn comparison(mesh: &Mesh) -> (f64, f64, f64) {
@@ -358,7 +466,7 @@ fn comparison(mesh: &Mesh) -> (f64, f64, f64) {
         mesh.bbox().unwrap().1.z as f64 / contact.sqrt().max(1.),
     )
 }
-fn compare(name: &str, source: &MultiSplitResult) {
+fn compare(name: &str, source: &MultiSplitResult) -> Vec<Vec<print_layout::Placement>> {
     let mut old = source.clone();
     arrange_surface_parts(&mut old, BED).unwrap();
     let now = std::time::Instant::now();
@@ -451,6 +559,7 @@ fn compare(name: &str, source: &MultiSplitResult) {
     // area independently rather than requiring every metric to win at once.
     assert!(after_total[1].is_finite() && after_total[1] > 0.);
     assert!(after_total[2] < before_total[2]);
+    plates
 }
 fn belt_samples() -> [Vec3; 16] {
     [
@@ -488,7 +597,8 @@ fn compare_six_seams() {
         .collect::<Vec<_>>();
     let result = split_multi_ex(&source, &cuts, false, BED).unwrap();
     assert_eq!((result.parts.len(), result.joint_pairs.len()), (7, 6));
-    compare("Vegeta", &result);
+    let plates = compare("Vegeta", &result);
+    check_upright_head(&result, &plates);
 }
 #[test]
 #[ignore = "local INVORA_TROPHY_V4 and INVORA_TROPHY_V5"]

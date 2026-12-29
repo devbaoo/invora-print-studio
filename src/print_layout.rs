@@ -65,14 +65,26 @@ pub fn plan(
         let group = groups.get(i).copied().unwrap_or(0);
         let room = bed - Vec3::new(2. * margin, 2. * margin, 0.);
         let mesh = &part.part.mesh;
+        // Surface seams name the detached neck owner Head. A file name or
+        // assembly index alone does not identify a supported neck.
+        let neck_depth = result
+            .joint_pairs
+            .iter()
+            .zip(&result.reports)
+            .find_map(|(j, r)| {
+                (j.peg_part == i && part.part.name == "Head").then_some(r.interlock_depth_mm)
+            });
         let fail = || {
+            if neck_depth.is_some() {
+                return "PLATE_FIT: unsafe_head".into();
+            }
             format!(
                 "PLATE_FIT: {}: no stable pose fits; split smaller or adjust orientation",
                 part.part.name
             )
         };
         let model = Model::new(result, i, mesh).ok_or_else(fail)?;
-        let pose = model.choose(i, room).ok_or_else(fail)?;
+        let pose = model.choose(i, room, neck_depth).ok_or_else(fail)?;
         let size = pose.hi - pose.lo;
         pending.push((group, margin, size.x * size.y, pose));
     }
@@ -326,7 +338,7 @@ impl<'a> Model<'a> {
         })
     }
 
-    fn choose(&self, i: usize, room: Vec3) -> Option<Pose> {
+    fn free_directions(&self) -> Vec<Vec3> {
         let mut dirs = self.directions.clone();
         for a in [-1., 1.] {
             for b in [-1., 1.] {
@@ -371,6 +383,28 @@ impl<'a> Model<'a> {
             let dir = settle(&bottom, up, 0.07, 12);
             add_direction(&mut dirs, dir);
         }
+        dirs
+    }
+
+    fn choose(&self, i: usize, room: Vec3, neck_depth: Option<f32>) -> Option<Pose> {
+        let dirs = if let Some(depth) = neck_depth {
+            // Seat the chamfered tip flat, never turn the face or crown down
+            // to save support. The automatic neck leans about 18 degrees.
+            let [peg] = self.joints.as_slice() else {
+                return None;
+            };
+            if !peg.peg
+                || -peg.axis.z < 20_f32.to_radians().cos()
+                || !depth.is_finite()
+                || depth <= LAYER
+                || depth > peg.depth + EPS
+            {
+                return None;
+            }
+            vec![-peg.axis]
+        } else {
+            self.free_directions()
+        };
         let mut candidates = vec![];
         for up in dirs {
             let q = Quat::from_rotation_arc(up, Vec3::Z).normalize();
@@ -378,7 +412,7 @@ impl<'a> Model<'a> {
             if hi.z - lo.z > room.z + EPS {
                 continue;
             }
-            let Some(p) = self.evaluate(i, q, lo, hi) else {
+            let Some(p) = self.evaluate(i, q, lo, hi, neck_depth) else {
                 continue;
             };
 
@@ -429,8 +463,33 @@ impl<'a> Model<'a> {
             .max_by(|a, b| a.placement.score.total_cmp(&b.placement.score))
     }
 
-    fn evaluate(&self, i: usize, q: Quat, lo: Vec3, hi: Vec3) -> Option<Placement> {
+    fn evaluate(
+        &self,
+        i: usize,
+        q: Quat,
+        lo: Vec3,
+        hi: Vec3,
+        neck_depth: Option<f32>,
+    ) -> Option<Placement> {
         let up = q.conjugate() * Vec3::Z;
+        let collar = if let Some(depth) = neck_depth {
+            let peg = &self.joints[0];
+            let seat = q * peg.center - lo;
+            // The reported radius is half the flat-to-flat width for square pegs.
+            let reach = peg.radius * std::f32::consts::SQRT_2;
+            if (seat.z - depth).abs() > EPS
+                || self.mesh.v.iter().any(|&v| {
+                    let p = q * v - lo;
+                    p.z <= LAYER && p.truncate().distance(seat.truncate()) > reach + EPS
+                })
+            {
+                return None;
+            }
+            Some((seat, peg.radius, reach))
+        } else {
+            None
+        };
+        let mut support_area = 0.;
         let mut base = vec![];
         let mut contact = 0.;
         let mut touches_bed = false;
@@ -450,7 +509,27 @@ impl<'a> Model<'a> {
             let mut bearing = 0.;
             if nz <= -std::f32::consts::FRAC_1_SQRT_2 {
                 let h = ((a + b + c) / 3.).dot(up) - lo.z;
-                if a.dot(up).min(b.dot(up)).min(c.dot(up)) <= lo.z + LAYER
+                if let Some((seat, radius, reach)) = collar {
+                    let placed = [a, b, c].map(|v| q * v - lo);
+                    if placed.iter().all(|p| p.z <= EPS) {
+                        // Only the real flat end counts as adhesion, not the
+                        // chamfer, the elevated collar or the supports.
+                        bearing = -area_vec.dot(up);
+                        touches_bed = true;
+                        contact += bearing;
+                    } else if nz <= -30_f32.to_radians().cos()
+                        && placed.iter().all(|p| {
+                            (p.z - seat.z).abs() <= radius
+                                && p.z > LAYER
+                                && p.truncate().distance(seat.truncate()) > reach + 0.5
+                        })
+                    {
+                        // Tree support can brace downward collar facets clear of
+                        // the shaft. Test mass against these, not the peg alone.
+                        base.push((q * ((a + b + c) / 3.) - lo).truncate());
+                        support_area += -area_vec.dot(up);
+                    }
+                } else if a.dot(up).min(b.dot(up)).min(c.dot(up)) <= lo.z + LAYER
                     && !self.joints.iter().any(|j| j.on_peg((a + b + c) / 3.))
                 {
                     let vertices = [a, b, c];
@@ -477,7 +556,7 @@ impl<'a> Model<'a> {
             detail_loss += area * detail * (0.25 * stairs + (-nz).max(0.) * (1. - bearing / area));
             detail_total += area * detail;
         }
-        if !touches_bed || contact < 0.25 {
+        if !touches_bed || contact < 0.25 || (collar.is_some() && support_area < contact) {
             return None;
         }
         let inset = stability(&mut base, (q * self.com - lo).truncate())?;
@@ -520,11 +599,14 @@ impl<'a> Model<'a> {
         if !score.is_finite() {
             return None;
         }
-        let caution = risk
+        let caution = collar.is_some()
+            || risk
             || inset < height * 0.05
             || height > contact.sqrt() * 6.
             || overhang > self.area * 0.12;
-        let reason = if contact > self.area * 0.10 {
+        let reason = if collar.is_some() {
+            "neck"
+        } else if contact > self.area * 0.10 {
             "flat"
         } else if !self.joints.is_empty() && joint > 0.68 {
             "joint"
