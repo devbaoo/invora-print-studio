@@ -1,8 +1,8 @@
 use glam::Vec3;
 use invora_print_studio::{
     arrange_surface_parts, load_parts, split_multi_ex, suggest_surface_seams,
-    surface_seam_from_points, surface_seam_from_stroke, surface_seam_from_strokes, write_3mf, Mesh,
-    JointKind, MultiCutItem, PartMesh, SurfaceSeam,
+    surface_seam_from_points, surface_seam_from_stroke, surface_seam_from_strokes, write_3mf,
+    CutSpec, JointKind, Mesh, MultiCutItem, PartMesh, SurfaceSeam,
 };
 use std::path::PathBuf;
 
@@ -258,6 +258,122 @@ fn nested_loops_allow_whole_transfers_but_reject_socket_damage() {
     let mut several = source.clone();
     several.push(source[0].clone());
     assert!(surface_seam_from_points(&several, &knots(4.)).is_err());
+}
+
+fn local_plane(mut spec: CutSpec, origin: Vec3, radius: f32) -> MultiCutItem {
+    spec.id = 6;
+    spec.label = "Waist".into();
+    spec.origin = origin;
+    spec.normal = Vec3::Z;
+    spec.radius_mm = Some(radius);
+    spec.joint = JointKind::SquarePegAuto;
+    MultiCutItem::Plane {
+        spec,
+        allow_unjointed: false,
+    }
+}
+
+#[test]
+fn mixed_plane_uses_the_clicked_rim_and_preserves_joint_ownership_in_either_order() {
+    let mut source = prism();
+    for v in &mut source[0].mesh.v {
+        v.z *= 4.;
+    }
+    let knots = source[0].mesh.v[..4]
+        .iter()
+        .map(|p| p.with_z(35.))
+        .collect::<Vec<_>>();
+    let mut upper = surface_seam_from_points(&source, &knots).unwrap();
+    upper.spec.id = 71;
+    let plane = |x, z, radius| local_plane(upper.spec.clone(), Vec3::new(x, 5., z), radius);
+    let seam = MultiCutItem::Seam(upper.clone());
+    // The hit is in the middle of a long edge. The selection disk contains
+    // neither the whole section nor even a single corner of the post.
+    let mut items = [seam.clone(), plane(12., 10., 4.)];
+    for (slot, order) in [(1, [2, 1]), (0, [1, 2])] {
+        let out = split_multi_ex(&source, &items, false, BED).unwrap();
+        assert_eq!(out.parts.len(), 3);
+        assert!(out.all_watertight);
+        assert_eq!(out.assembly_order, order);
+        assert_eq!(out.joint_pairs[1 - slot].socket_part, slot + 1);
+        let report = &out.reports[slot];
+        assert_eq!(report.joints[0].kind, JointKind::SquarePegAuto);
+        assert_eq!(report.plane_normal, Vec3::Z);
+        assert!((report.plane_origin.z - 10.).abs() < 0.001);
+        items.reverse();
+    }
+    let fail = |item| split_multi_ex(&source, &[seam.clone(), item], false, BED).unwrap_err();
+    assert!(fail(plane(14., 10., 20.)).starts_with("seam:6:loop:Local plane"));
+    for z in [33., 35.6] {
+        let error = fail(plane(12., z, 4.));
+        assert!(error.starts_with("seam:6,71:damage:"), "{z}: {error}");
+    }
+    for r in [0., -1., f32::NAN, f32::INFINITY] {
+        assert!(fail(plane(12., 10., r)).contains("Local plane"));
+    }
+    let MultiCutItem::Plane { mut spec, .. } = plane(12., 10., 4.) else {
+        unreachable!()
+    };
+    fail(MultiCutItem::Plane {
+        spec: spec.clone(),
+        allow_unjointed: true,
+    });
+    fail(MultiCutItem::Plane {
+        spec: CutSpec {
+            radius_mm: None,
+            ..spec.clone()
+        },
+        allow_unjointed: false,
+    });
+    spec.joint = JointKind::Dovetail;
+    fail(MultiCutItem::Plane {
+        spec,
+        allow_unjointed: false,
+    });
+
+    let doubled = [source[0].clone(), source[0].clone()];
+    let error = split_multi_ex(&doubled, &[plane(12., 10., 4.), seam], false, BED).unwrap_err();
+    assert!(
+        error.starts_with("seam:6:loop:Local plane") && error.contains("ambiguous"),
+        "{error}"
+    );
+}
+
+#[test]
+#[ignore = "local 3MF: set INVORA_VEGETA_3MF"]
+fn mixed_flat_waist_and_three_suggested_seams_leave_both_arms_whole() {
+    let path = std::env::var_os("INVORA_VEGETA_3MF").expect("set INVORA_VEGETA_3MF");
+    let source = load_parts(std::path::Path::new(&path)).unwrap();
+    let seams = suggest_surface_seams(&source);
+    let origin = Vec3::new(140., 127.8, 125.);
+    for (radius, first) in [(28., false), (20., true)] {
+        let mut items: Vec<_> = seams[..3].iter().cloned().map(MultiCutItem::Seam).collect();
+        let slot = if first { 0 } else { 3 };
+        items.insert(slot, local_plane(seams[0].spec.clone(), origin, radius));
+        let out = split_multi_ex(&source, &items, false, BED).unwrap();
+        assert_eq!(out.parts.len(), 5);
+        assert!(out.all_watertight && out.parts.iter().all(|p| p.part.mesh.is_watertight()));
+        assert_eq!(out.joint_pairs.len(), 4);
+        assert!(out
+            .reports
+            .iter()
+            .all(|r| r.joints.len() == 1 && r.min_wall_ok));
+        assert!((out.reports[slot].plane_origin.z - origin.z).abs() < 0.001);
+        assert_eq!(out.reports[slot].plane_normal, Vec3::Z);
+        let torso = slot + 1;
+        assert_eq!(out.assembly_order[0], torso);
+        for (i, pair) in out.joint_pairs.iter().enumerate() {
+            assert_eq!(pair.socket_part, if i == slot { 0 } else { torso });
+        }
+        for name in ["Right arm", "Left arm"] {
+            let arm = out.parts.iter().find(|p| p.part.name == name).unwrap();
+            let (lo, hi) = arm.part.mesh.bbox().unwrap();
+            assert!(
+                lo.z < 112. && hi.z > 161.,
+                "missing hand or shoulder: {name}"
+            );
+        }
+    }
 }
 
 #[test]

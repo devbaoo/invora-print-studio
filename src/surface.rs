@@ -368,6 +368,10 @@ fn resolve(m: &Mesh, s: &SurfaceSeam) -> Result<(Mesh, Mesh, Vec<u32>), String> 
             "Knots must follow a single separating loop. Adjust the path or pull direction".into(),
         );
     };
+    open_ring(m, &d, ring)
+}
+
+fn open_ring(m: &Mesh, d: &[f32], ring: &[Edge]) -> Result<(Mesh, Mesh, Vec<u32>), String> {
     // Vertex components across uncut edges identify the two sides even when a
     // bent limb crosses the sheet again far from the selected joint.
     let nv = m.v.len() as u32;
@@ -408,7 +412,7 @@ fn resolve(m: &Mesh, s: &SurfaceSeam) -> Result<(Mesh, Mesh, Vec<u32>), String> 
         v: m.v.clone(),
         t: vec![],
     };
-    left.v.extend(ring.iter().map(|&e| crossing(m, &d, e)));
+    left.v.extend(ring.iter().map(|&e| crossing(m, d, e)));
     let mut right = Mesh {
         v: left.v.clone(),
         t: vec![],
@@ -445,7 +449,7 @@ fn resolve(m: &Mesh, s: &SurfaceSeam) -> Result<(Mesh, Mesh, Vec<u32>), String> 
         two.t.extend([[x, j, l], [x, l, y]]);
     }
     if !details.is_empty() {
-        crate::seam_sweep::attach_details(&mut left, &mut right, details.into_values(), &d)?;
+        crate::seam_sweep::attach_details(&mut left, &mut right, details.into_values(), d)?;
     }
     let rim = (nv..left.v.len() as u32).collect();
     Ok((left, right, rim))
@@ -751,6 +755,63 @@ fn resolve_owner(
     found.ok_or(detail)
 }
 
+fn plane_projection(spec: &CutSpec) -> impl Fn(Vec3) -> DVec2 + '_ {
+    let [u, v, _] = plane_basis(spec.normal);
+    move |p| {
+        let q = p - spec.origin;
+        DVec2::new(q.dot(u) as f64, q.dot(v) as f64)
+    }
+}
+
+// The radius selects a section, not every branch touched by a disk. A skin
+// click must land on the rim; an edited center can also be inside the section.
+fn resolve_plane_owner(
+    parts: &[MultiSplitPart],
+    spec: &CutSpec,
+) -> Result<(usize, Mesh, Mesh, Vec<u32>), String> {
+    let radius = spec
+        .radius_mm
+        .filter(|r| r.is_finite() && *r > 0. && spec.origin.is_finite())
+        .ok_or("Local plane needs a finite anchor and positive radius")?;
+    let project = plane_projection(spec);
+    let signed = |p: Vec3| (p - spec.origin).dot(spec.normal);
+    let mut selected = None;
+    for (index, part) in parts.iter().enumerate() {
+        let m = &part.part.mesh;
+        let Some((lo, hi)) = m.bbox() else { continue };
+        if spec.origin.clamp(lo, hi).distance(spec.origin) > 0.35 {
+            continue;
+        }
+        let d = distances(m, signed);
+        let mut hit = None;
+        for ring in rings(m, &d)? {
+            let outline: Vec<_> = ring.iter().map(|&e| project(crossing(m, &d, e))).collect();
+            let gap = sd(DVec2::ZERO, &edges(&outline).collect::<Vec<_>>());
+            if gap >= -0.35 && gap.abs() <= radius as f64 {
+                if hit.is_some() || selected.is_some() {
+                    return Err("Local plane is ambiguous; pick a single rim".into());
+                }
+                hit = Some(ring);
+            }
+        }
+        if let Some(ring) = hit {
+            selected = Some((index, d, ring));
+        }
+    }
+    let (index, d, ring) = selected.ok_or("Local plane has no loop at the selected point")?;
+    let m = &parts[index].part.mesh;
+    // `distances` nudges exact vertex hits to keep the triangulation valid.
+    // Never retry a neighbouring slice or fit a curved field to a flat pick.
+    if !ring
+        .iter()
+        .all(|&e| signed(crossing(m, &d, e)).abs() < 0.001)
+    {
+        return Err("Local plane rim exceeds the flatness tolerance".into());
+    }
+    let (a, b, rim) = open_ring(m, &d, &ring)?;
+    Ok((index, a, b, rim))
+}
+
 fn assembly_error(error: &str, ids: &[usize]) -> String {
     let mut fields = error.splitn(4, ':');
     if fields.next() == Some("joint") {
@@ -839,10 +900,14 @@ pub(crate) fn split_seams(
     let mut guards: Vec<crate::seam_seat::JointGuard> = vec![];
     let mut ids = vec![];
     for (index, item) in items.iter().enumerate() {
-        let MultiCutItem::Seam(s) = item else {
-            return Err("Do not mix surfaces with plane or patch cuts".into());
+        let (mut spec, guide) = match item {
+            MultiCutItem::Seam(s) => (s.spec.clone(), Some(s)),
+            MultiCutItem::Plane {
+                spec,
+                allow_unjointed: false,
+            } => (spec.clone(), None),
+            _ => return Err("Only jointed local planes can be combined with surface seams".into()),
         };
-        let mut spec = s.spec.clone();
         let context = |code: &str, detail: &str| format!("seam:{}:{code}:{detail}", spec.id);
         spec.normal = spec
             .normal
@@ -851,7 +916,7 @@ pub(crate) fn split_seams(
         // A repeated guide can coincide exactly with a previous rim. Detect it
         // before retriangulation could create a zero-volume sliver.
         if let Some(previous) = items[..index].iter().position(|item| {
-            matches!(item, MultiCutItem::Seam(prior) if prior.points.len() == s.points.len()
+            matches!((guide, item), (Some(s), MultiCutItem::Seam(prior)) if prior.points.len() == s.points.len()
                 && prior.points.iter().all(|p| s.points.contains(p)))
         }) {
             return Err(format!(
@@ -859,7 +924,11 @@ pub(crate) fn split_seams(
                 spec.id, ids[previous]
             ));
         }
-        let (owner, a, b, rim) = resolve_owner(&pieces, s).map_err(|e| context("loop", &e))?;
+        let (owner, a, b, rim) = match guide {
+            Some(s) => resolve_owner(&pieces, s),
+            None => resolve_plane_owner(&pieces, &spec),
+        }
+        .map_err(|e| context("loop", &e))?;
         let (a_start, b_start) = (a.t.len(), b.t.len());
         let new_id = pieces.len();
         // Only the two fragments of the cut owner can inherit its joint sides.
@@ -875,25 +944,34 @@ pub(crate) fn split_seams(
                 }
             }
         }
+        let project = plane_projection(&spec);
+        let flat_outline = (guide.is_none() && !pairs.is_empty()).then(|| {
+            rim.iter()
+                .map(|&i| project(a.v[i as usize]))
+                .collect::<Vec<_>>()
+        });
         let r = crate::seam_seat::close_seam(&pieces[owner].part.mesh, a, b, &rim, &spec).map_err(
             |e| {
                 // A thin slice can fail to seat a new key before we recheck the
                 // old one. Name the previous joint only if the failed seam
                 // passes through its seat's required backing, inside this loop.
                 if e.contains("wall") {
-                    if let Ok(field) = Field::fit(s) {
-                        let outline: Vec<_> =
-                            field.offsets.iter().map(|&(p, _)| p.as_dvec2()).collect();
-                        for (i, pair) in pairs.iter().enumerate() {
-                            if pair.peg_part != owner && pair.socket_part != owner {
-                                continue;
-                            }
-                            let seat = reports[i].plane_origin;
-                            if field.signed(seat).abs() < spec.min_wall
-                                && in_poly(field.xy(seat - field.origin).as_dvec2(), &outline)
-                            {
-                                return format!("seam:{},{}:damage:{e}", spec.id, ids[i]);
-                            }
+                    let field = guide.and_then(|s| Field::fit(s).ok());
+                    let outline = match &field {
+                        Some(f) => f.offsets.iter().map(|&(p, _)| p.as_dvec2()).collect(),
+                        None => flat_outline.unwrap_or_default(),
+                    };
+                    for (i, pair) in pairs.iter().enumerate() {
+                        if pair.peg_part != owner && pair.socket_part != owner {
+                            continue;
+                        }
+                        let seat = reports[i].plane_origin;
+                        let (gap, xy) = match &field {
+                            Some(f) => (f.signed(seat), f.xy(seat - f.origin).as_dvec2()),
+                            None => ((seat - spec.origin).dot(spec.normal), project(seat)),
+                        };
+                        if gap.abs() < spec.min_wall && in_poly(xy, &outline) {
+                            return format!("seam:{},{}:damage:{e}", spec.id, ids[i]);
                         }
                     }
                 }
