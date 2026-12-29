@@ -31,7 +31,7 @@ import {
   computeCost,
   exportPreset,
   exportSplit,
-  generatePreset,
+  refreshSource,
   getEnvironment,
   getInitialFile,
   installPreset,
@@ -41,9 +41,11 @@ import {
   pickModelFile,
   pickSavePath,
   plateErrorMessage,
+  recordActual,
   revealPath,
   runSlicer,
   savePrices,
+  setCostInputs,
   SplitError,
   splitByColor,
   splitDestinations,
@@ -54,9 +56,13 @@ import {
 import { COPY } from "./lib/i18n";
 import { matchShortcut, type BrushAction } from "./lib/shortcuts.ts";
 import {
+  DEFAULT_BUSINESS_SETTINGS,
+  DEFAULT_COST_OVERRIDES,
   DEFAULT_POWER_SETTINGS,
   DEFAULT_PRESET_REQUEST,
+  type BusinessSettings,
   type CameraPreset,
+  type CostOverrides,
   type CutSpecDto,
   type EnvironmentDto,
   type Lang,
@@ -131,6 +137,9 @@ export function App() {
 
   const [req, setReq] = useState<PresetRequest>(DEFAULT_PRESET_REQUEST);
   const [power, setPower] = useState<PowerSettings>(DEFAULT_POWER_SETTINGS);
+  const [measurements, setMeasurements] = useState<Record<string,CostOverrides>>({});
+  const [quoteJobs] = useState(createSplitSession);
+  const [business, setBusiness] = useState<BusinessSettings>(DEFAULT_BUSINESS_SETTINGS);
   const [splitParams, setSplitParams] = useState<SplitRequestDto>(DEFAULT_SPLIT_PARAMS);
 
   const [model, setModel] = useState<LoadModelResponse | null>(null);
@@ -209,6 +218,10 @@ export function App() {
   const layout = layoutActive ? profile.data : undefined;
   const printReq = layoutActive ? profile.input!.req : req;
   const printPower = layoutActive ? profile.input!.power : power;
+  // A reading covers one entire print job, not the same number of grams per copy.
+  const quoteScope = layoutActive ? `${profile.input!.result_id}:${plateIndex}` : 'source';
+  const quoteKey = `${quoteScope}:${printReq.batch_qty}`;
+  const costOverrides = measurements[quoteKey] ?? DEFAULT_COST_OVERRIDES;
   const printModel = model && layout ? { ...model, ...layout,
     analysis: {...layout.analysis, volume_cm3:layout.mesh_summary.volume_cm3},
     bundle_error:null, slicer_metrics:null } : model;
@@ -347,7 +360,10 @@ export function App() {
   // Load environment on mount
   useEffect(() => {
     getEnvironment()
-      .then((e) => setEnv(e))
+      .then((e) => {
+        setEnv(e);
+        if (e.business) setBusiness(e.business);
+      })
       .catch((err) => pushToast("err", String(err)));
   }, [pushToast]);
 
@@ -370,6 +386,9 @@ export function App() {
       invalidate();
       reviewPresets.current = false;
       setModel(null);
+      quoteJobs.invalidate();
+      setMeasurements({});
+      setBusiness(prev => ({...prev, market_price_vnd: null}));
       setHiddenCutIds([]);
       setCollapsed(false);
       setPointMoveReq(null);
@@ -385,7 +404,7 @@ export function App() {
       setShowSplitView(false);
       setExplodeMm(0);
       try {
-        const res = await loadModel(filePath, req, power);
+        const res = await loadModel(filePath, {...req, preset_name:null}, power);
         if (!current()) return;
         setModel(res);
         const h = res.analysis
@@ -402,7 +421,7 @@ export function App() {
         if (current()) setLoading(false);
       }
     },
-    [req, power, lang, pushToast, loads, invalidate, syncHistory, leavingDraft, sourceJobs],
+    [req, power, lang, pushToast, loads, invalidate, syncHistory, leavingDraft, sourceJobs, quoteJobs],
   );
 
   // Windows Open With: run once, including development StrictMode effect replay.
@@ -451,11 +470,11 @@ export function App() {
     const current = sourceJobs.start();
     setSourceBusy(true);
     try {
-      const [bundle,cost] = model.is_3mf ? await generatePreset(settings,watts)
-        : [null, await computeCost(settings,watts,null)] as const;
-      if (current()) setModel(prev => prev ? {...prev, bundle, bundle_error:null, cost} : prev);
+      const [bundle,cost,analysis] = await refreshSource(model,settings,watts);
+      if (current()) setModel(prev => prev ? {...prev, bundle, bundle_error:null, cost,
+        analysis:analysis ?? prev.analysis, slicer_metrics:cost.source === 'Slicer' ? prev.slicer_metrics : null} : prev);
     } catch (err) {
-      if (current()) setModel(prev => prev ? {...prev, bundle:null, bundle_error:String(err)} : prev);
+      if (current()) setModel(prev => prev ? {...prev, bundle:null, slicer_metrics:null, bundle_error:String(err)} : prev);
     } finally {
       if (current()) setSourceBusy(false);
     }
@@ -913,6 +932,48 @@ export function App() {
     }
   }, [model, req, power, lang, pushToast, layoutActive, sourceBusy, sourceJobs]);
 
+  const handleCostInputs = async (overrides: CostOverrides, nextBusiness: BusinessSettings) => {
+    if (!model || (layoutActive ? !layout : sourceBusy)) return;
+    const current = quoteJobs.start();
+    const sameSource = sourceJobs.current();
+    const samePlate = profile.current();
+    const sharedChange = nextBusiness !== business;
+    setMeasurements(prev => ({...prev, [quoteKey]:overrides}));
+    setBusiness(nextBusiness);
+    try {
+      const quote = await setCostInputs(printReq, printPower, overrides, nextBusiness, layout?.result_id, plateIndex);
+      if (!current()) return;
+      if (samePlate() && (layoutActive || sharedChange)) profile.update({});
+      if (sameSource() && (!layoutActive || sharedChange)) {
+        const cost = layoutActive ? await computeCost(req, power, null) : quote;
+        if (current() && sameSource()) setModel(prev => prev ? {...prev,cost} : prev);
+      }
+    } catch (err) {
+      if (!current()) return;
+      setMeasurements(prev => ({...prev, [quoteKey]:costOverrides}));
+      setBusiness(business);
+      pushToast('err', String(err));
+    }
+  };
+
+  const handleRecordActual = useCallback(
+    async (grams: number, hours: number) => {
+      if (!model || layoutActive) return;
+      const current = sourceJobs.current();
+      try {
+        const cost = await recordActual(req, power, grams, hours);
+        if (current()) setModel((prev) => (prev ? { ...prev, cost } : prev));
+        if (current()) {
+          profile.update({});
+          pushToast("ok", COPY[lang].cost.actualSaved);
+        }
+      } catch (err) {
+        pushToast("err", String(err));
+      }
+    },
+    [model, layoutActive, req, power, lang, pushToast, sourceJobs, profile.update],
+  );
+
   const handleSavePrices = useCallback(
     async (prices: Record<string, number>) => {
       const current = sourceJobs.current();
@@ -1171,7 +1232,7 @@ export function App() {
                 )}
               </div>
             ) : activeTab === "analyze" ? (
-              layoutActive && !layout ? null : <AnalyzeTab model={printModel!} lang={lang} onNavigate={navigate} />
+              (layoutActive ? !layout : sourceBusy) ? null : <AnalyzeTab model={printModel!} lang={lang} onNavigate={navigate} />
             ) : activeTab === "preset" ? (
               <PresetTab
                 key={layoutActive ? `${profile.input?.result_id}:${plateIndex}` : 'source'}
@@ -1272,8 +1333,11 @@ export function App() {
               />
             ) : (
               <CostTab
+                key={quoteScope}
                 splitBasis={layoutActive}
                 refreshing={layoutActive ? !layout : sourceBusy}
+                quoteError={layoutActive ? profileError : model.bundle_error}
+                onEditPreset={() => navigate('preset')}
                 cost={printModel!.cost}
                 req={printReq}
                 power={printPower}
@@ -1286,6 +1350,10 @@ export function App() {
                 onUpdatePower={(p) => void handleUpdatePower(p)}
                 onRunSlicer={() => void handleRunSlicer()}
                 onSavePrices={(p) => void handleSavePrices(p)}
+                overrides={costOverrides}
+                business={business}
+                onChangeInputs={(o, b) => void handleCostInputs(o, b)}
+                onRecordActual={(g, h) => void handleRecordActual(g, h)}
               />
             )}
           </div>

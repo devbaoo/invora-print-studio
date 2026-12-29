@@ -4,9 +4,9 @@ use eframe::egui::{
 };
 use glam::Vec3;
 use invora_print_studio::{
-    analyze_3mf, compute_cost_breakdown, discover_creality_env, discover_slicer, export_and_launch_solidcraft,
+    analyze_3mf, analyze_parts, compute_cost_breakdown, discover_creality_env, discover_slicer, export_and_launch_solidcraft,
     export_next_to_3mf, export_preset_json, generate_companion_filament_preset, generate_process_preset,
-    install_filament_preset, install_process_preset, load_parts, parse_3mf_slicer_metadata, reveal_in_explorer,
+    install_filament_preset, install_process_preset, load_parts, reveal_in_explorer,
     slice_with_cli, split_parts, write_3mf, AnalysisReport, CalibrationStore, CrealityEnv, GeneratedPresetBundle,
     JointSite, PartMesh, PresetRequest, PreviewPart, PriceStore, SlicerMetrics, SplitMode,
     SplitParams, SplitReport, SplitResult,
@@ -41,7 +41,6 @@ struct Loaded {
     is_3mf: bool,
     parts: Vec<PartMesh>,
     analysis: Option<AnalysisReport>,
-    metrics: Option<SlicerMetrics>,
     bundle: Option<Result<GeneratedPresetBundle, String>>,
 }
 
@@ -49,7 +48,7 @@ struct Loaded {
 enum Msg {
     Load(Result<Loaded, String>),
     Split(Result<(Vec<PartMesh>, Vec<SplitReport>), String>),
-    Slice(Result<SlicerMetrics, String>),
+    Slice(u64, Result<SlicerMetrics, String>),
 }
 
 pub struct InvoraApp {
@@ -57,6 +56,7 @@ pub struct InvoraApp {
     tx: Sender<Msg>,
     rx: Receiver<Msg>,
     loading: bool,
+    preset_revision: u64,
     splitting: bool,
     /// Full split output (all parts); `st.split_result` only holds the first A/B pair.
     split_out: Vec<PartMesh>,
@@ -87,13 +87,18 @@ fn preview(parts: &[PartMesh]) -> Vec<PreviewPart> {
 fn load_job(path: PathBuf, req: PresetRequest, env: CrealityEnv) -> Result<Loaded, String> {
     let is_3mf = path.extension().and_then(|e| e.to_str()).is_some_and(|e| e.eq_ignore_ascii_case("3mf"));
     let parts = load_parts(&path)?;
-    if !is_3mf {
-        return Ok(Loaded { path, is_3mf, parts, analysis: None, metrics: None, bundle: None });
-    }
-    let analysis = analyze_3mf(&path, req.material.process_class(), 0.4, None)?;
-    let metrics = parse_3mf_slicer_metadata(&path);
-    let bundle = Some(generate_process_preset(&req, Some(&analysis), &env));
-    Ok(Loaded { path, is_3mf, parts, analysis: Some(analysis), metrics, bundle })
+    let nozzle = req.nozzle.parse::<f64>().ok().filter(|n| n.is_finite() && *n > 0.0).unwrap_or(0.4);
+    // Mesh analysis belongs on the loader thread, never in the per-frame inspector.
+    let analysis = if is_3mf {
+        Some(analyze_3mf(&path, req.material.process_class(), nozzle, req.archetype_override)?)
+    } else {
+        analyze_parts(&parts, req.material.process_class(), nozzle, req.archetype_override).ok()
+    }.map(|mut a| {
+        a.file = path.display().to_string();
+        a
+    });
+    let bundle = analysis.as_ref().map(|a| generate_process_preset(&req, Some(a), &env));
+    Ok(Loaded { path, is_3mf, parts, analysis, bundle })
 }
 
 impl InvoraApp {
@@ -123,6 +128,7 @@ impl InvoraApp {
             tx,
             rx,
             loading: false,
+            preset_revision: 0,
             splitting: false,
             split_out: Vec::new(),
             fb: None,
@@ -145,8 +151,10 @@ impl InvoraApp {
         if !supported(&path) {
             return self.say(Tone::Err, format!("{}: {}", tr(self.st.lang, Key::ErrorPrefix), tr(self.st.lang, Key::DropHint)));
         }
+        self.preset_revision += 1;
         self.loading = true;
         self.st.current_file = Some(path.clone());
+        self.st.req.preset_name = None;
         self.say(Tone::Neutral, tr(self.st.lang, Key::Working));
         let (tx, req, env) = (self.tx.clone(), self.st.req.clone(), self.st.env.clone());
         thread::spawn(move || {
@@ -161,6 +169,8 @@ impl InvoraApp {
     }
 
     fn regenerate(&mut self) {
+        self.preset_revision += 1;
+        self.st.slicer_metrics = None;
         let r = generate_process_preset(&self.st.req, self.st.analysis.as_ref(), &self.st.env);
         self.apply_bundle(r);
     }
@@ -213,10 +223,11 @@ impl InvoraApp {
         else {
             return;
         };
+        let revision = self.preset_revision;
         self.st.slicer_running = true;
         let tx = self.tx.clone();
         thread::spawn(move || {
-            let _ = tx.send(Msg::Slice(slice_with_cli(&bin, &path, &bundle, 300)));
+            let _ = tx.send(Msg::Slice(revision, slice_with_cli(&bin, &path, &bundle, 300)));
         });
     }
 
@@ -225,7 +236,7 @@ impl InvoraApp {
         st.is_3mf = l.is_3mf;
         st.current_file = Some(l.path);
         st.analysis = l.analysis;
-        st.slicer_metrics = l.metrics;
+        st.slicer_metrics = None;
         st.split_result = None;
         st.split_error = None;
         st.bundle = None;
@@ -282,8 +293,9 @@ impl InvoraApp {
                     self.splitting = false;
                     self.on_split(r);
                 }
-                Msg::Slice(r) => {
+                Msg::Slice(revision, r) => {
                     self.st.slicer_running = false;
+                    if revision != self.preset_revision { continue; }
                     match r {
                         Ok(m) => {
                             self.st.slicer_metrics = Some(m);
@@ -733,4 +745,21 @@ pub fn run_gui(
         Box::new(move |cc| Ok(Box::new(InvoraApp::new(cc, initial_file)))),
     )
     .map_err(|e| format!("Failed to launch GUI: {e}"))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn loaded_mesh_has_a_named_preset_and_cached_estimate() {
+        let path = std::env::temp_dir().join(format!("CableTray{}.obj", std::process::id()));
+        std::fs::write(&path, "v 0 0 0\nv 20 0 0\nv 0 20 0\nv 0 0 20\nf 1 3 2\nf 1 2 4\nf 1 4 3\nf 2 3 4\n").unwrap();
+        let model = load_job(path.clone(), PresetRequest::default(), CrealityEnv::default());
+        std::fs::remove_file(path).unwrap();
+        let model = model.unwrap();
+        let bundle = model.bundle.expect("preset for OBJ").unwrap();
+        assert!(bundle.effective.preset_name.to_lowercase().contains("cable"));
+        assert!(bundle.cost_estimate.unwrap().total_g > 0.);
+    }
 }

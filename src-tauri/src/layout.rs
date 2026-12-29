@@ -1,6 +1,6 @@
 //! Analyze exactly the geometry used by export without replacing the source model.
 use super::{
-    compute_cost_breakdown, generate_process_preset, summarize_parts, AnalysisReport, AppState,
+    generate_process_preset, summarize_parts, AnalysisReport, AppState,
     CostBreakdown, GeneratedPresetBundle, MeshSummaryDto, PowerSettings, PresetRequest,
     SplitOutput,
 };
@@ -60,6 +60,8 @@ pub(super) fn analyze_plate(
     )?;
     if let Some(plate) = output.plates.get(plate_index) {
         quality_recommendations(&mut analysis, parts, nozzle, plate.neck_support);
+    } else if output.joints.count > 0 {
+        protect_joint_shell(&mut analysis, nozzle);
     }
     Ok(AnalyzedOutput {
         analysis,
@@ -104,6 +106,10 @@ pub(super) fn quality_recommendations(
             rec.brim_width_mm = width;
         }
     }
+    protect_joint_shell(a, nozzle);
+}
+
+fn protect_joint_shell(a: &mut AnalysisReport, nozzle: f64) {
     // Aim for 1.6 mm of shell at joint roots; a narrow nozzle cannot usefully
     // add unlimited perimeters. Do not weaken an existing thicker recommendation.
     let loops = (1.6 / nozzle).ceil().clamp(3., 5.) as u32;
@@ -119,6 +125,9 @@ impl AppState {
         target: Option<AnalysisTarget>,
     ) -> Result<GeneratedPresetBundle, String> {
         let Some(target) = target else {
+            if self.analysis.is_some() && !self.same_analysis_basis(req) {
+                return Err(super::geometry::STALE.into());
+            }
             return generate_process_preset(req, self.analysis.as_ref(), &self.env);
         };
         let (analysis, output) = self.geometry.layout_for(target, req)?;
@@ -141,6 +150,10 @@ impl AppState {
                 .retain(|k, _| !matches!(k.trim(), "name" | "print_settings_id"));
         }
         let mut bundle = if output.plates.is_empty() {
+            // Fast may otherwise reduce a three-wall joint to two on wider nozzles.
+            if output.joints.count > 0 && req.material.process_class() != "TPU" {
+                plate_req.wall_loops_override.get_or_insert(analysis.thin_features.recommended_wall_loops.max(3));
+            }
             generate_process_preset(&plate_req, Some(analysis), &self.env)?
         } else {
             invora_print_studio::preset::generate_plate_preset(&plate_req, analysis, &self.env)?
@@ -203,28 +216,10 @@ impl AppState {
         bundle: &GeneratedPresetBundle,
         target: Option<AnalysisTarget>,
     ) -> Result<CostBreakdown, String> {
-        let estimate = match bundle.cost_estimate.as_ref() {
-            Some(est) => est,
-            None if target.is_none() => {
-                return Ok(super::compute_current_cost(self, req, power, price))
-            }
-            None => return Err("Không thể ước tính chi phí cho các phần đã tách.".into()),
-        };
-        // The source 3MF's sliced weights and times are invalid for a new layout.
-        let metrics = if target.is_some() {
-            None
-        } else {
-            self.slicer_metrics.as_ref()
-        };
-        Ok(compute_cost_breakdown(
-            estimate,
-            req.material,
-            price.or(req.price_per_kg_vnd),
-            &self.prices,
-            &self.calibration,
-            metrics,
-            power,
-        ))
+        if target.is_some() && bundle.cost_estimate.is_none() {
+            return Err("Không thể ước tính chi phí cho các phần đã tách.".into());
+        }
+        Ok(self.cost_from(Some(bundle), req, power, price, target))
     }
 }
 

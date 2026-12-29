@@ -7,6 +7,7 @@ import type {
   LayerHeightChoice,
   Material,
   PresetRequest,
+  PrintIntent,
   SupportInterfaceMaterial,
   SupportModeOverride,
 } from "../lib/types";
@@ -41,9 +42,9 @@ const LAYER_OPTIONS: { value: LayerHeightChoice; label: string }[] = [
   { value: "Lh016", label: "0.16" },
   { value: "Lh020", label: "0.20" },
   { value: "Lh024", label: "0.24" },
+  { value: "Lh028", label: "0.28" },
 ];
 
-const PLATE_LAYERS = [...LAYER_OPTIONS, {value:'Lh028' as const,label:'0.28'}];
 const SUPPORT_OPTIONS: { value: SupportModeOverride; label: string }[] = [
   { value: "Auto", label: "Auto" },
   { value: "Off", label: "Off" },
@@ -172,6 +173,27 @@ export const PresetTab: React.FC<PresetTabProps> = ({
         </label>
       </div>}
 
+      {/* Print intent: Auto follows the measured detail of the model */}
+      <div className="space-y-1.5">
+        <span className="text-xs font-medium block" style={{ color: "var(--studio-ink-secondary)" }}>
+          {t.intent}
+        </span>
+        <SegmentedControl<PrintIntent>
+          compact
+          options={[
+            { value: "Auto", label: t.intentAuto },
+            { value: "Quality", label: t.intentQuality },
+            { value: "Balanced", label: t.intentBalanced },
+            { value: "Fast", label: t.intentFast },
+          ]}
+          value={req.intent ?? "Auto"}
+          onChange={(intent) => onUpdateReq({ intent })}
+        />
+        <p className="text-[11px] leading-snug" style={{ color: "var(--studio-ink-muted)" }}>
+          {t.intentHint}
+        </p>
+      </div>
+
       {/* Layer height segmented */}
       <div className="space-y-1.5">
         <div className="flex items-center justify-between">
@@ -186,7 +208,7 @@ export const PresetTab: React.FC<PresetTabProps> = ({
         </div>
         <SegmentedControl
           compact
-          options={autoLayer ? [LAYER_OPTIONS[0]] : printPlate ? PLATE_LAYERS.filter(o => layerAllowed(req.nozzle,o.value)) : LAYER_OPTIONS}
+          options={autoLayer ? [LAYER_OPTIONS[0]] : printPlate ? LAYER_OPTIONS.filter(o => layerAllowed(req.nozzle,o.value)) : LAYER_OPTIONS}
           value={req.layer_height}
           onChange={(layer_height) => onUpdateReq({ layer_height })}
         />

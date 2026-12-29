@@ -4,7 +4,7 @@ use crate::ui::theme::*;
 use crate::ui::widgets::{field_row, panel_card, secondary_button, stat_tile, status_pill, Tone};
 use eframe::egui::{self, RichText, TextEdit};
 use invora_print_studio::{
-    compute_cost_breakdown, filament_catalog, CostEstimate, CostSource, EvnTariff, SlicerKind, EVN_TARIFF_EFFECTIVE,
+    compute_cost_breakdown, fallback_cost_estimate, filament_catalog, CostEstimate, CostSource, EvnTariff, SlicerKind, EVN_TARIFF_EFFECTIVE,
 };
 
 /// Tier number; 0 = commercial.
@@ -17,35 +17,12 @@ const TARIFFS: [(EvnTariff, u8); 6] = [
     (EvnTariff::Commercial, 0),
 ];
 
-/// Heuristic for meshes with no slice; same constants as the CLI path in main.rs.
+/// Shared with the CLI: analyses the mesh like a 3MF, flat volume heuristic only as a last resort.
 pub(crate) fn mesh_estimate(st: &StudioState) -> Option<CostEstimate> {
-    const FILL: f64 = 0.35;
-    const FLOW_MM3_S: f64 = 9.2;
-    if st.parts.is_empty() {
+    if st.parts.is_empty() || st.analysis.is_some() {
         return None;
     }
-    let (q, mat) = (st.req.batch_qty.max(1), st.req.material);
-    let vol: f64 = st.parts.iter().map(|p| p.mesh.volume_mm3().abs()).sum();
-    let g = vol * FILL / 1000.0 * mat.density_g_cm3() * q as f64;
-    let min = vol * FILL * q as f64 / FLOW_MM3_S / 60.0;
-    Some(CostEstimate {
-        material: mat.display_name().into(),
-        layer_height_mm: 0.2,
-        batch_qty: q,
-        part_g: g,
-        support_g: 0.0,
-        purge_g: 0.0,
-        total_g: g,
-        per_unit_g: g / q as f64,
-        waste_pct: 0.0,
-        extrusion_minutes: min,
-        cfs_swap_minutes: 0.0,
-        total_print_minutes: min,
-        total_print_hours: min / 60.0,
-        total_cost_vnd: g / 1000.0 * st.prices.price_per_kg(mat),
-        cost_per_unit_vnd: g / q as f64 / 1000.0 * st.prices.price_per_kg(mat),
-        warnings: vec![],
-    })
+    Some(fallback_cost_estimate(&st.parts, &st.req))
 }
 
 fn vnd(v: f64) -> String {
@@ -117,6 +94,7 @@ pub fn show(ui: &mut egui::Ui, st: &mut StudioState) -> TabAction {
             CostSource::SlicerMetadata3mf => (tr(l, Key::Src3mf), Tone::Ok),
             CostSource::Calibrated => (tr(l, Key::SrcCalibrated), Tone::Ok),
             CostSource::Estimate => (tr(l, Key::SrcEstimate), Tone::Warn),
+            CostSource::Override => ("Manual override", Tone::Ok),
         };
         panel_card(ui, tr(l, Key::CostBreakdown), |ui| {
             ui.horizontal(|ui| {

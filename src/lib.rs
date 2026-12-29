@@ -19,12 +19,14 @@ pub use splitter::surface::{
 pub mod validator;
 
 pub use analyzer::{
-    analyze_3mf, AnalysisReport, Archetype, BBoxMm, Classification, ColorAnalysis,
+    analyze_3mf, analyze_parts, detail_score, AnalysisReport, Archetype, BBoxMm, Classification, ColorAnalysis,
     OverhangMetrics, SlicingRecommendations, ThinFeatureMetrics,
 };
 pub use costing::{
-    compute_cost_breakdown, filament_catalog, CalFactor, CalibrationStore, CostBreakdown,
-    CostSource, EvnTariff, FilamentSpec, PowerSettings, PriceStore, EVN_TARIFF_EFFECTIVE,
+    compute_cost_breakdown, compute_cost_full, compute_pricing, filament_catalog, margin_at_price,
+    price_for_margin, BusinessSettings, CalFactor, CalibrationStore, CostBreakdown, CostInputs,
+    CostOverrides, CostSource, EvnTariff, FilamentSpec, PowerSettings, PriceStore,
+    PricingBreakdown, EVN_TARIFF_EFFECTIVE,
 };
 pub use installer::{
     discover_creality_env, export_next_to_3mf, export_preset_json, format_preset_json_pretty,
@@ -37,7 +39,7 @@ pub use mesh::{
 };
 pub use preview3d::{OrbitCamera, PreviewPart, Viewport3D};
 pub use preset::{
-    estimate_cost, generate_companion_filament_preset, generate_process_preset,
+    adaptive_layer_height, fallback_cost_estimate, PrintIntent, estimate_cost, generate_companion_filament_preset, generate_process_preset,
     sanitize_preset_name_from_path, snap_layer_height, BrimOverride, CompanionChecks,
     CompanionFilamentPreset, CostEstimate, EffectiveSummary, GeneratedPresetBundle,
     LayerHeightChoice, Material, OrientationMode, PresetRequest, SupportInterfaceMaterial,

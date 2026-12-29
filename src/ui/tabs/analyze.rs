@@ -24,7 +24,7 @@ pub fn show(ui: &mut egui::Ui, st: &mut StudioState) -> TabAction {
         return action;
     }
 
-    if let (true, Some(a)) = (st.is_3mf, st.analysis.as_ref()) {
+    if let Some(a) = st.analysis.as_ref() {
         let b = &a.bbox_mm;
         let overhang = a.overhangs.true_overhang_55_65_mm2 + a.overhangs.true_overhang_65_plus_mm2;
         ui.columns(4, |c| {

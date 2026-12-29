@@ -1,13 +1,14 @@
 use glam::Vec3;
 use invora_print_studio::{
-    analyze_3mf, compute_cost_breakdown, discover_creality_env, discover_slicer,
+    analyze_3mf, analyze_parts, compute_cost_full, fallback_cost_estimate, discover_creality_env, discover_slicer,
     cut_from_stroke_classified_parts, load_colored_parts, split_by_color, split_multi_ex,
     ColorPaletteItem, ColorSplitParams, ColorSplitPart, ContourCut, LoadedModelColors,
     MultiCutItem, SmallPatchPolicy, export_next_to_3mf, export_preset_json, filament_catalog,
     find_solidcraft, generate_companion_filament_preset, generate_process_preset,
     installer::install_confirmed, parse_3mf_slicer_metadata,
     reveal_in_explorer, slice_with_cli, split_parts, suggest_cuts, AnalysisReport,
-    CalibrationStore, CostBreakdown, CostEstimate, CrealityEnv, CutSpec, GeneratedPresetBundle,
+    BusinessSettings, CostInputs, CostOverrides,
+    CalibrationStore, CostBreakdown, CrealityEnv, CutSpec, GeneratedPresetBundle,
     JointKind, Material, Mesh, MultiSplitPart, PartMesh, PowerSettings, PresetRequest, PriceStore, SlicerBinary, SlicerMetrics, SplitMode,
     SplitParams, SplitReport, EVN_TARIFF_EFFECTIVE, MultiSplitResult,
     suggest_surface_seams, surface_seam_from_points, SurfaceSeam,
@@ -15,7 +16,7 @@ use invora_print_studio::{
 use serde::{Deserialize, Serialize};
 use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
-use std::sync::Mutex;
+use std::sync::{Arc, Mutex};
 use tauri::{ipc::Response, State};
 
 mod geometry;
@@ -29,6 +30,42 @@ use layout::{analyze_plate, finish_analysis, AnalysisTarget, SplitAnalysisDto};
 mod surface_tests;
 use geometry::{check_destination, cut_items, preview_packet, GeometryState, SplitOutput, BED};
 
+#[derive(PartialEq)]
+struct SliceKey {
+    model_id: u64,
+    material: Material,
+    nozzle: String,
+    printer: String,
+    process: serde_json::Map<String, serde_json::Value>,
+}
+
+impl SliceKey {
+    fn new(model_id: u64, req: &PresetRequest, bundle: &GeneratedPresetBundle) -> Self {
+        let mut process = bundle.preset.clone();
+        // Renaming a preset or editing prices doesn't change toolpaths.
+        process.remove("name");
+        process.remove("print_settings_id");
+        Self {
+            model_id,
+            material: req.material,
+            nozzle: req.nozzle.clone(),
+            printer: req.printer.clone(),
+            process,
+        }
+    }
+}
+
+// The map belongs to one loaded model; re-analysis of the same plate keeps its quote.
+type QuoteKey = (Option<(u64, usize)>, u32);
+
+fn quote_key(target: Option<AnalysisTarget>, qty: u32) -> QuoteKey {
+    (target.map(|t| (t.result_id, t.plate_index)), qty.max(1))
+}
+
+fn shop_settings(settings: BusinessSettings) -> BusinessSettings {
+    BusinessSettings { market_price_vnd: None, ..settings }
+}
+
 struct AppState {
     current_file: Option<PathBuf>,
     is_3mf: bool,
@@ -36,11 +73,17 @@ struct AppState {
     geometry: GeometryState,
     colored_model: Option<LoadedModelColors>,
     analysis: Option<AnalysisReport>,
+    analysis_request: PresetRequest,
+    analysis_revision: u64,
     slicer_metrics: Option<SlicerMetrics>,
+    pending_slice: Option<Arc<SliceKey>>,
+    live_slice: Option<(Arc<SliceKey>, SlicerMetrics)>,
     env: CrealityEnv,
     slicer_bin: Option<SlicerBinary>,
     prices: PriceStore,
     calibration: CalibrationStore,
+    business: BusinessSettings,
+    cost_overrides: BTreeMap<QuoteKey, CostOverrides>,
 }
 
 impl Default for AppState {
@@ -52,12 +95,84 @@ impl Default for AppState {
             geometry: GeometryState::default(),
             colored_model: None,
             analysis: None,
+            analysis_request: PresetRequest::default(),
+            analysis_revision: 0,
             slicer_metrics: None,
+            pending_slice: None,
+            live_slice: None,
             env: discover_creality_env(),
             slicer_bin: discover_slicer(None),
             prices: PriceStore::load(),
             calibration: CalibrationStore::load(),
+            business: shop_settings(BusinessSettings::load()),
+            cost_overrides: BTreeMap::new(),
         }
+    }
+}
+
+impl AppState {
+    fn same_analysis_basis(&self, req: &PresetRequest) -> bool {
+        self.analysis_request.nozzle == req.nozzle
+            && self.analysis_request.material == req.material
+            && self.analysis_request.archetype_override == req.archetype_override
+    }
+
+    fn begin_slice(&mut self, req: &PresetRequest, bundle: &GeneratedPresetBundle) -> Arc<SliceKey> {
+        let ticket = Arc::new(SliceKey::new(self.geometry.model_id, req, bundle));
+        self.pending_slice = Some(ticket.clone());
+        ticket
+    }
+
+    fn finish_slice(&mut self, ticket: Arc<SliceKey>, metrics: SlicerMetrics) -> Result<(), String> {
+        self.geometry.check_model(ticket.model_id)?;
+        // A second run for even the same profile supersedes the first one.
+        if !self.pending_slice.as_ref().is_some_and(|t| Arc::ptr_eq(t, &ticket)) {
+            return Err(geometry::STALE.into());
+        }
+        self.pending_slice = None;
+        self.live_slice = Some((ticket, metrics));
+        Ok(())
+    }
+
+    fn cost_from(
+        &self,
+        bundle: Option<&GeneratedPresetBundle>,
+        req: &PresetRequest,
+        power: &PowerSettings,
+        price: Option<f64>,
+        target: Option<AnalysisTarget>,
+    ) -> CostBreakdown {
+        let fallback;
+        let est = match bundle.and_then(|b| b.cost_estimate.as_ref()) {
+            Some(est) => est,
+            None => {
+                fallback = fallback_cost_estimate(&self.parts, req);
+                &fallback
+            }
+        };
+        // The CLI slices the source, never the geometry of a split plate.
+        let metrics = if target.is_some() {
+            None
+        } else {
+            self.live_slice.as_ref().and_then(|(key, metrics)| {
+                let current = SliceKey::new(self.geometry.model_id, req, bundle?);
+                (**key == current).then_some(metrics)
+            })
+        };
+        let overrides = self.cost_overrides.get(&quote_key(target, req.batch_qty)).copied().unwrap_or_default();
+        compute_cost_full(&CostInputs {
+            est,
+            material: req.material,
+            price_override_vnd: price.or(req.price_per_kg_vnd),
+            prices: &self.prices,
+            cal: &self.calibration,
+            slicer: metrics,
+            power,
+            overrides: &overrides,
+            business: &self.business,
+            // The file's plate_1 metadata has no verifiable preset or material fingerprint.
+            ignore_embedded_metrics: true,
+        })
     }
 }
 
@@ -87,6 +202,7 @@ pub struct EnvironmentDto {
     pub slicer_path: Option<String>,
     pub solidcraft_path: Option<String>,
     pub evn_effective: String,
+    pub business: BusinessSettings,
     pub catalog: Vec<CatalogItemDto>,
     pub samples: Vec<SampleFileDto>,
     pub app_version: String,
@@ -546,70 +662,19 @@ fn summarize_parts(parts: &[PartMesh]) -> MeshSummaryDto {
     }
 }
 
-fn synthetic_cost_estimate_from_parts(parts: &[PartMesh], req: &PresetRequest) -> CostEstimate {
-    let summary = summarize_parts(parts);
-    let lh = req
-        .layer_height
-        .as_mm_str()
-        .and_then(|s| s.parse::<f64>().ok())
-        .unwrap_or(0.16);
-    let density = req.material.density_g_cm3();
-    // Shell + 15% infill heuristic (~0.42 fill factor on solid volume)
-    let fill_factor = 0.42;
-    let part_g = (summary.volume_cm3 * fill_factor * density).max(0.5);
-    let support_g = part_g * 0.08;
-    let total_g = (part_g + support_g) * req.batch_qty.max(1) as f64;
-    let per_unit_g = part_g + support_g;
-    // Rough flow rate heuristic for SPARKX i7 (~8.5 cm3/h at 0.16mm)
-    let cm3_per_hour = (8.5 * (lh / 0.16)).clamp(4.0, 18.0);
-    let extrusion_minutes = ((summary.volume_cm3 * fill_factor * 1.08) / cm3_per_hour * 60.0)
-        * req.batch_qty.max(1) as f64;
-    let total_print_hours = (extrusion_minutes / 60.0).max(0.1);
-    let price = req
-        .price_per_kg_vnd
-        .unwrap_or_else(|| req.material.default_price_per_kg_vnd());
-    let total_cost_vnd = (total_g / 1000.0) * price;
-    CostEstimate {
-        material: req.material.display_name().to_string(),
-        layer_height_mm: lh,
-        batch_qty: req.batch_qty.max(1),
-        part_g,
-        support_g,
-        purge_g: 0.0,
-        total_g,
-        per_unit_g,
-        waste_pct: 8.0,
-        extrusion_minutes,
-        cfs_swap_minutes: 0.0,
-        total_print_minutes: extrusion_minutes,
-        total_print_hours,
-        total_cost_vnd,
-        cost_per_unit_vnd: total_cost_vnd / req.batch_qty.max(1) as f64,
-        warnings: vec!["STL/OBJ geometry heuristic (no 3MF metadata)".to_string()],
+fn analyze_source(
+    path: &Path, is_3mf: bool, parts: &[PartMesh], req: &PresetRequest,
+) -> Result<AnalysisReport, String> {
+    let nozzle = req.nozzle.parse::<f64>().ok()
+        .filter(|n| n.is_finite() && *n > 0.0)
+        .ok_or("Đường kính đầu phun không hợp lệ.")?;
+    let material = req.material.process_class();
+    if is_3mf {
+        return analyze_3mf(path, material, nozzle, req.archetype_override);
     }
-}
-
-fn compute_current_cost(
-    st: &AppState,
-    req: &PresetRequest,
-    power: &PowerSettings,
-    price_override: Option<f64>,
-) -> CostBreakdown {
-    let est = st
-        .analysis
-        .as_ref()
-        .and_then(|analysis| generate_process_preset(req, Some(analysis), &st.env).ok())
-        .and_then(|b| b.cost_estimate)
-        .unwrap_or_else(|| synthetic_cost_estimate_from_parts(&st.parts, req));
-    compute_cost_breakdown(
-        &est,
-        req.material,
-        price_override,
-        &st.prices,
-        &st.calibration,
-        st.slicer_metrics.as_ref(),
-        power,
-    )
+    let mut report = analyze_parts(parts, material, nozzle, req.archetype_override)?;
+    report.file = path.display().to_string();
+    Ok(report)
 }
 
 fn discover_sample_files() -> Vec<SampleFileDto> {
@@ -747,6 +812,7 @@ fn get_environment(state: State<'_, Mutex<AppState>>) -> Result<EnvironmentDto, 
             .map(|b| b.path.to_string_lossy().to_string()),
         solidcraft_path: find_solidcraft().map(|p| p.to_string_lossy().to_string()),
         evn_effective: EVN_TARIFF_EFFECTIVE.to_string(),
+        business: st.business,
         catalog,
         samples: discover_sample_files(),
         app_version: env!("CARGO_PKG_VERSION").to_string(),
@@ -805,23 +871,14 @@ async fn load_geometry(
             let color_count = ids.len();
             let mesh_summary = summarize_parts(&parts);
             let preview_parts = build_colored_preview_parts(&colored);
-            if !is_3mf {
-                return Ok((false, parts, None, None, None, preview_parts, mesh_summary, colored, color_count));
-            }
-            let analysis = analyze_3mf(&pb_clone, req_clone.material.process_class(), 0.4, None)?;
-            let metrics = parse_3mf_slicer_metadata(&pb_clone);
-            let bundle_res = Some(generate_process_preset(&req_clone, Some(&analysis), &env));
-            Ok((
-                true,
-                parts,
-                Some(analysis),
-                metrics,
-                bundle_res,
-                preview_parts,
-                mesh_summary,
-                colored,
-                color_count,
-            ))
+            let analysis = match analyze_source(&pb_clone, is_3mf, &parts, &req_clone) {
+                Ok(report) => Some(report),
+                Err(e) if is_3mf => return Err(e),
+                Err(_) => None, // Raw meshes can still be previewed and priced by volume.
+            };
+            let metrics = if is_3mf { parse_3mf_slicer_metadata(&pb_clone) } else { None };
+            let bundle_res = analysis.as_ref().map(|a| generate_process_preset(&req_clone, Some(a), &env));
+            Ok((is_3mf, parts, analysis, metrics, bundle_res, preview_parts, mesh_summary, colored, color_count))
         })
         .await
         .map_err(|e| format!("Task join error: {e}"))??;
@@ -840,8 +897,13 @@ async fn load_geometry(
     st.colored_model = Some(colored);
     st.analysis = analysis.clone();
     st.slicer_metrics = metrics.clone();
+    st.analysis_request = req.clone();
+    st.pending_slice = None;
+    st.live_slice = None;
+    st.cost_overrides.clear();
+    st.business.market_price_vnd = None;
 
-    let cost = compute_current_cost(&st, &req, &power, None);
+    let cost = st.cost_from(bundle.as_ref(), &req, &power, None, None);
     drop(st);
     let file_name = pb
         .file_name()
@@ -881,17 +943,66 @@ async fn analyze_split_cmd(
     finish_analysis(&mut st, target, &req, &power, data)
 }
 
+type PresetResponse = (GeneratedPresetBundle, CostBreakdown, Option<AnalysisReport>);
+
 #[tauri::command]
-fn generate_preset_cmd(
+async fn generate_preset_cmd(
+    model_id: u64,
     target: Option<AnalysisTarget>,
     req: PresetRequest,
     power: PowerSettings,
     state: State<'_, Mutex<AppState>>,
-) -> Result<(GeneratedPresetBundle, CostBreakdown), String> {
-    let st = state.lock().map_err(|_| "State lock poisoned")?;
-    let bundle = st.preset_for(&req, target)?;
-    let cost = st.preset_cost(&req, &power, None, &bundle, target)?;
-    Ok((bundle, cost))
+) -> Result<PresetResponse, String> {
+    generate_profile(model_id, target, req, power, &state).await
+}
+
+async fn generate_profile(
+    model_id: u64,
+    target: Option<AnalysisTarget>,
+    req: PresetRequest,
+    power: PowerSettings,
+    state: &Mutex<AppState>,
+) -> Result<PresetResponse, String> {
+    let (revision, work) = {
+        let mut st = state.lock().map_err(|_| "State lock poisoned")?;
+        st.geometry.check_model(model_id)?;
+        if target.is_some() {
+            let bundle = st.preset_for(&req, target)?;
+            let cost = st.preset_cost(&req, &power, None, &bundle, target)?;
+            return Ok((bundle, cost, None));
+        }
+        st.analysis_revision += 1;
+        let work = if st.same_analysis_basis(&req) {
+            None
+        } else {
+            st.pending_slice = None;
+            let path = st.current_file.clone().ok_or(geometry::STALE)?;
+            let parts = if st.is_3mf { Vec::new() } else { st.parts.clone() };
+            Some((path, st.is_3mf, parts, req.clone()))
+        };
+        (st.analysis_revision, work)
+    };
+    let report = if let Some((path, is_3mf, parts, request)) = work {
+        Some(tauri::async_runtime::spawn_blocking(move || analyze_source(&path, is_3mf, &parts, &request))
+            .await.map_err(|e| format!("Analysis task error: {e}"))??)
+    } else {
+        None
+    };
+    let mut st = state.lock().map_err(|_| "State lock poisoned")?;
+    st.geometry.check_model(model_id)?;
+    if revision != st.analysis_revision {
+        return Err(geometry::STALE.into());
+    }
+    if let Some(report) = report {
+        st.analysis = Some(report);
+        st.analysis_request = req.clone();
+    }
+    let bundle = st.preset_for(&req, None)?;
+    if st.pending_slice.as_ref().is_some_and(|key| **key != SliceKey::new(model_id, &req, &bundle)) {
+        st.pending_slice = None;
+    }
+    let cost = st.preset_cost(&req, &power, None, &bundle, None)?;
+    Ok((bundle, cost, st.analysis.clone()))
 }
 
 #[tauri::command]
@@ -1079,6 +1190,7 @@ async fn suggest_cuts_cmd(
 }
 
 #[tauri::command]
+#[allow(clippy::too_many_arguments)] // Keep named arguments compatible with the existing IPC payload.
 async fn stroke_to_cut_cmd(
     intent: String,
     model_id: u64,
@@ -1456,11 +1568,8 @@ fn compute_cost_cmd(
     state: State<'_, Mutex<AppState>>,
 ) -> Result<CostBreakdown, String> {
     let st = state.lock().map_err(|_| "State lock poisoned")?;
-    if target.is_some() {
-        let bundle = st.preset_for(&req, target)?;
-        return st.preset_cost(&req, &power, price_override, &bundle, target);
-    }
-    Ok(compute_current_cost(&st, &req, &power, price_override))
+    let bundle = st.preset_for(&req, target)?;
+    st.preset_cost(&req, &power, price_override, &bundle, target)
 }
 
 #[tauri::command]
@@ -1470,8 +1579,8 @@ async fn run_slicer_cmd(
     power: PowerSettings,
     state: State<'_, Mutex<AppState>>,
 ) -> Result<(SlicerMetricsDto, CostBreakdown), String> {
-    let (file, slicer, bundle) = {
-        let st = state.lock().map_err(|_| "State lock poisoned")?;
+    let (file, slicer, bundle, ticket) = {
+        let mut st = state.lock().map_err(|_| "State lock poisoned")?;
         st.geometry.check_model(model_id)?;
         let file = st
             .current_file
@@ -1481,19 +1590,100 @@ async fn run_slicer_cmd(
             .slicer_bin
             .clone()
             .ok_or("Không tìm thấy CLI slicer (OrcaSlicer / Bambu Studio / PrusaSlicer) trên máy.")?;
-        let bundle = generate_process_preset(&req, st.analysis.as_ref(), &st.env)?;
-        (file, slicer, bundle)
+        let bundle = st.checked_preset(&req, None)?;
+        let ticket = st.begin_slice(&req, &bundle);
+        (file, slicer, bundle, ticket)
     };
-    let metrics =
-        tauri::async_runtime::spawn_blocking(move || slice_with_cli(&slicer, &file, &bundle, 60))
-            .await
-            .map_err(|e| format!("Slicer task error: {e}"))??;
+    let (bundle, result) = tauri::async_runtime::spawn_blocking(move || {
+        let result = slice_with_cli(&slicer, &file, &bundle, 60);
+        (bundle, result)
+    }).await.map_err(|e| format!("Slicer task error: {e}"))?;
+    let metrics = result?;
+    let mut st = state.lock().map_err(|_| "State lock poisoned")?;
+    let dto = SlicerMetricsDto::from(&metrics);
+    st.finish_slice(ticket, metrics)?;
+    let cost = st.preset_cost(&req, &power, None, &bundle, None)?;
+    Ok((dto, cost))
+}
+
+/// Stores the user's manual weights/hours and shop-cost policy, then re-prices the current model.
+#[tauri::command]
+fn set_cost_inputs_cmd(
+    model_id: u64,
+    target: Option<AnalysisTarget>,
+    req: PresetRequest,
+    power: PowerSettings,
+    overrides: CostOverrides,
+    business: BusinessSettings,
+    state: State<'_, Mutex<AppState>>,
+) -> Result<CostBreakdown, String> {
     let mut st = state.lock().map_err(|_| "State lock poisoned")?;
     st.geometry.check_model(model_id)?;
-    let dto = SlicerMetricsDto::from(&metrics);
-    st.slicer_metrics = Some(metrics);
-    let cost = compute_current_cost(&st, &req, &power, None);
-    Ok((dto, cost))
+    st.set_cost_inputs(target, &req, &power, overrides, business)
+}
+
+impl AppState {
+    fn set_cost_inputs(
+        &mut self,
+        target: Option<AnalysisTarget>,
+        req: &PresetRequest,
+        power: &PowerSettings,
+        overrides: CostOverrides,
+        business: BusinessSettings,
+    ) -> Result<CostBreakdown, String> {
+        // Validate the target and pricing policy before changing any shared state.
+        let bundle = self.preset_for(req, target)?;
+        if business.margin_pct + business.platform_fee_pct >= 100.0 {
+            return Err("Tổng biên lợi nhuận và phí phải nhỏ hơn 100%.".into());
+        }
+        let business = business.sanitized();
+        let shop = shop_settings(business);
+        if shop_settings(self.business) != shop {
+            shop.save().map_err(|e| format!("Không lưu được cài đặt chi phí: {e}"))?;
+        }
+        self.business = business;
+        let key = quote_key(target, req.batch_qty);
+        if overrides == CostOverrides::default() {
+            self.cost_overrides.remove(&key);
+        } else {
+            self.cost_overrides.insert(key, overrides);
+        }
+        self.preset_cost(req, power, None, &bundle, target)
+    }
+}
+
+/// Teaches the estimator from a finished print: the next estimate for this material and layer
+/// height is scaled by actual/estimated grams and hours. Uses the raw estimate, never overrides.
+#[tauri::command]
+fn record_actual_cmd(
+    model_id: u64,
+    req: PresetRequest,
+    power: PowerSettings,
+    actual_g: f64,
+    actual_hours: f64,
+    state: State<'_, Mutex<AppState>>,
+) -> Result<CostBreakdown, String> {
+    if !(actual_g.is_finite() && actual_g > 0.0 && actual_hours.is_finite() && actual_hours > 0.0) {
+        return Err("Khối lượng và thời gian thực tế phải lớn hơn 0.".into());
+    }
+    let mut st = state.lock().map_err(|_| "State lock poisoned")?;
+    st.geometry.check_model(model_id)?;
+    let bundle = st.preset_for(&req, None)?;
+    let est = bundle.cost_estimate.clone().unwrap_or_else(|| fallback_cost_estimate(&st.parts, &req));
+    let mut calibration = st.calibration.clone();
+    calibration.record_actual(
+        req.material.process_class(),
+        est.layer_height_mm,
+        est.total_g,
+        actual_g,
+        est.total_print_hours,
+        actual_hours,
+    );
+    calibration
+        .save()
+        .map_err(|e| format!("Không lưu được hiệu chỉnh: {e}"))?;
+    st.calibration = calibration;
+    st.preset_cost(&req, &power, None, &bundle, None)
 }
 
 #[tauri::command]
@@ -1575,6 +1765,8 @@ pub fn run() {
             compute_cost_cmd,
             run_slicer_cmd,
             save_prices_cmd,
+            set_cost_inputs_cmd,
+            record_actual_cmd,
             reveal_path_cmd,
             updater::open_update_page,
             updater::check_for_updates,

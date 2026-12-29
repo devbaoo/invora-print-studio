@@ -179,8 +179,8 @@ export const AnalyzeTab: React.FC<AnalyzeTabProps> = ({ model, lang, onNavigate 
         </div>
       </div>
 
-      {/* Quick Cost Snapshot */}
-      <div
+      {/* A rejected preset must not display the last valid quote. */}
+      {!model.bundle_error && <div
         className="flex items-center justify-between gap-2 px-3.5 py-3 rounded-xl border"
         style={{ borderColor: "var(--studio-border)" }}
       >
@@ -205,7 +205,7 @@ export const AnalyzeTab: React.FC<AnalyzeTabProps> = ({ model, lang, onNavigate 
         >
           <ArrowRight className="w-4 h-4" />
         </button>
-      </div>
+      </div>}
 
       {/* Next step CTAs */}
       <div className="grid grid-cols-2 gap-2.5 pt-1 [&>button]:leading-tight [&>button]:text-center">

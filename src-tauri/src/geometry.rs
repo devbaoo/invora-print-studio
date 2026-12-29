@@ -7,7 +7,7 @@ use super::{
 use serde::Serialize;
 use std::{borrow::Cow, path::Path, sync::Arc};
 
-const STALE: &str = "Mô hình hoặc thiết lập đã thay đổi. Vui lòng thử lại.";
+pub(super) const STALE: &str = "Mô hình hoặc thiết lập đã thay đổi. Vui lòng thử lại.";
 
 #[derive(Default, Clone, Copy)]
 pub(super) struct JointSummary {
@@ -67,7 +67,7 @@ pub(super) struct SplitOutput {
 pub(super) struct GeometryState {
     revision: u64,
     load_id: u64,
-    model_id: u64,
+    pub(super) model_id: u64,
     output: Option<Arc<SplitOutput>>,
     analysis_id: u64,
     plate_index: usize,

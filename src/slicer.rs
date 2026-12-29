@@ -176,6 +176,42 @@ fn write_json(p: &Path, v: &Value) -> Result<(), String> {
         .map_err(|e| format!("write {}: {e}", p.display()))
 }
 
+fn prusa_settings(bundle: &GeneratedPresetBundle) -> String {
+    use std::fmt::Write;
+    let eff = &bundle.effective;
+    let mut ini = format!(
+        "bed_shape = 0x0,260x0,260x260,0x260\nmax_print_height = 255\ngcode_flavor = klipper\n\
+         nozzle_diameter = {}\nfilament_density = {}\nlayer_height = {}\nperimeters = {}\nfill_density = {}%\n\
+         support_material = {}\nsupport_material_buildplate_only = {}\n",
+        eff.nozzle, eff.material.density_g_cm3(), eff.layer_height_mm, eff.wall_loops,
+        eff.infill_density_pct, u8::from(!matches!(eff.support_mode.as_str(), "off" | "none")),
+        u8::from(eff.support_on_build_plate_only),
+    );
+    if eff.support_mode.starts_with("tree-") {
+        ini.push_str("support_material_style = organic\n");
+    }
+    // Creality serializes some settings as per-extruder arrays. Only copy numeric values.
+    for (key, prusa) in [
+        ("outer_wall_speed", "external_perimeter_speed"),
+        ("inner_wall_speed", "perimeter_speed"),
+        ("sparse_infill_speed", "infill_speed"),
+        ("top_surface_speed", "top_solid_infill_speed"),
+        ("support_speed", "support_material_speed"),
+        ("support_interface_speed", "support_material_interface_speed"),
+        ("support_interface_top_layers", "support_material_interface_layers"),
+        ("support_top_z_distance", "support_material_contact_distance"),
+        ("top_shell_layers", "top_solid_layers"),
+        ("bottom_shell_layers", "bottom_solid_layers"),
+    ] {
+        let Some(v) = bundle.preset.get(key) else { continue };
+        let number = v.get(0).unwrap_or(v).as_str().and_then(|s| s.parse::<f64>().ok());
+        if let Some(n) = number.filter(|n| n.is_finite() && *n >= 0.0) {
+            writeln!(ini, "{prusa} = {n}").unwrap();
+        }
+    }
+    ini
+}
+
 pub fn slice_with_cli(
     slicer: &SlicerBinary,
     model: &Path,
@@ -194,12 +230,7 @@ pub fn slice_with_cli(
     let mut cmd = Command::new(&slicer.path);
     if slicer.kind == SlicerKind::PrusaSlicer {
         let ini = d.join("config.ini");
-        let txt = format!(
-            "bed_shape = 0x0,260x0,260x260,0x260\nmax_print_height = 255\nnozzle_diameter = 0.4\n\
-             layer_height = {lh}\nperimeters = {}\nfill_density = {}%\ngcode_flavor = klipper\n",
-            eff.wall_loops, eff.infill_density_pct
-        );
-        std::fs::write(&ini, txt).map_err(|e| format!("write ini: {e}"))?;
+        std::fs::write(&ini, prusa_settings(bundle)).map_err(|e| format!("write ini: {e}"))?;
         cmd.args(["--export-gcode", "--load"]).arg(&ini).arg("-o").arg(d.join("out.gcode"));
     } else {
         write_json(
@@ -208,7 +239,7 @@ pub fn slice_with_cli(
                 "type": "machine", "name": "Invora SPARKX i7", "from": "User", "version": "1.9.0.0",
                 "printer_technology": "FFF", "gcode_flavor": "klipper",
                 "printable_area": ["0x0", "260x0", "260x260", "0x260"],
-                "printable_height": "255", "nozzle_diameter": ["0.4"],
+                "printable_height": "255", "nozzle_diameter": [eff.nozzle],
             }),
         )?;
         let mut process = bundle.preset.clone();
@@ -223,6 +254,7 @@ pub fn slice_with_cli(
             &json!({
                 "type": "filament", "name": "Invora filament", "from": "User", "version": "1.9.0.0",
                 "filament_type": [eff.material.process_class()],
+                "filament_density": [eff.material.density_g_cm3().to_string()],
             }),
         )?;
         cmd.current_dir(d)
@@ -268,6 +300,26 @@ pub fn slice_with_cli(
 mod tests {
     use super::*;
     use std::io::Write;
+
+    #[test]
+    fn slicer_settings_follow_the_generated_profile() {
+        use crate::{generate_process_preset, CrealityEnv, PresetRequest, SupportModeOverride};
+        for (mode, enabled) in [(SupportModeOverride::Off, 0), (SupportModeOverride::TreeOrganic, 1)] {
+            let req = PresetRequest {
+                support_mode: mode,
+                nozzle: "0.6".into(),
+                support_on_build_plate_only: Some(true),
+                ..Default::default()
+            };
+            let bundle = generate_process_preset(&req, None, &CrealityEnv::default()).unwrap();
+            let ini = prusa_settings(&bundle);
+            assert!(ini.contains("nozzle_diameter = 0.6\n"));
+            assert!(ini.contains(&format!("support_material = {enabled}\n")));
+            assert!(ini.contains("support_material_buildplate_only = 1\n"));
+            assert!(ini.contains("external_perimeter_speed = "));
+            assert!(ini.contains("filament_density = "));
+        }
+    }
 
     #[test]
     fn orca_footer() {

@@ -233,6 +233,35 @@ pub struct AnalysisReport {
     pub parse_ms: u64,
 }
 
+/// How much surface detail a model carries, 0.0 (plain block) to 1.0 (fine sculpt).
+/// Continuous so layer height, shells and speed can scale with the model instead of only
+/// switching on the archetype. Blends an archetype prior with measured geometry:
+/// smallest feature, triangle density, curved top and steep-overhang share of the footprint.
+pub fn detail_score(a: &AnalysisReport) -> f64 {
+    let prior = match a.classification.archetype {
+        Archetype::FineDetail => 0.85,
+        Archetype::FigurineTrophy => 0.70,
+        Archetype::Charm3d => 0.60,
+        Archetype::CombThinTeeth => 0.50,
+        Archetype::KeychainFlat | Archetype::MechanismClicker => 0.35,
+        Archetype::FunctionalCase => 0.15,
+        Archetype::StructuralBracket => 0.10,
+    };
+    let min_feature = a.thin_features.estimated_min_feature_mm;
+    let feature = if min_feature > 0.0 { ((3.0 - min_feature) / 2.5).clamp(0.0, 1.0) } else { 0.0 };
+    let tri_density = a.triangle_count as f64 / a.volume_cm3.max(0.5);
+    // Subdividing a flat extrusion changes triangle density, not printable detail.
+    let tris = if a.flat_top_ratio >= 0.90 && a.bed_contact_ratio >= 0.90 && !a.is_stepped_top {
+        0.0
+    } else {
+        ((tri_density - 200.0) / 4800.0).clamp(0.0, 1.0)
+    };
+    let curved = if a.is_curved_top { 1.0 } else { 0.0 };
+    let steep = a.overhangs.true_overhang_55_65_mm2 + a.overhangs.true_overhang_65_plus_mm2;
+    let overhang = (steep / a.footprint_area_mm2.max(1.0)).clamp(0.0, 1.0);
+    (0.40 * prior + 0.25 * feature + 0.20 * tris + 0.10 * curved + 0.05 * overhang).clamp(0.0, 1.0)
+}
+
 fn round_dec(v: f64, places: i32) -> f64 {
     let f = 10f64.powi(places);
     (v * f).round() / f
@@ -1659,22 +1688,14 @@ fn rasterize_tri_to_grid(
     let dz1 = z1 - z0;
     let dz2 = z2 - z0;
 
-    let span_cells = (ix1 - ix0 + 1) * (iy1 - iy0 + 1);
-    let max_cells_per_tri = 8000usize;
-    let rstep = if span_cells <= max_cells_per_tri {
-        1
-    } else {
-        ((span_cells as f64 / max_cells_per_tri as f64).sqrt() as usize).max(1)
-    };
-
+    // Sample every cell of the bounded grid. Skipping alternating columns on
+    // broad triangles breaks contiguous widths into fictitious one-cell fins.
     let eps = -1e-4;
-    let mut iy = iy0;
-    while iy <= iy1 {
+    for iy in iy0..=iy1 {
         let py = gy0 + (iy as f64 + 0.5) * cell;
         let ry = py - y0;
         let row_off = iy * nx;
-        let mut ix = ix0;
-        while ix <= ix1 {
+        for ix in ix0..=ix1 {
             let px = gx0 + (ix as f64 + 0.5) * cell;
             let rx = px - x0;
             let u = (rx * dy2 - ry * dx2) * inv_denom;
@@ -1689,9 +1710,7 @@ fn rasterize_tri_to_grid(
                     }
                 }
             }
-            ix += rstep;
         }
-        iy += rstep;
     }
 }
 
@@ -2229,8 +2248,8 @@ fn classify_archetype(
     // 3. Tall figurines, trophies, statues, busts
     if bbox_z >= 60.0
         && (is_curved_top
-            || height_to_contact_ratio >= 1.8
-            || triangle_count >= 150_000
+            || ((height_to_contact_ratio >= 1.8 || triangle_count >= 150_000)
+                && (flat_total_ratio < 0.90 || is_stepped_top))
             || has_kw(&[
                 "trophy",
                 "figurine",
@@ -2352,8 +2371,10 @@ fn classify_archetype(
     // 8. Fine-detail kits / micro parts / crowns / jewelry
     if thin_features.estimated_min_feature_mm <= 2.2
         || (body_count >= 4 && bbox_z <= 45.0)
-        || bbox_x.max(bbox_y).max(bbox_z) <= 45.0
-        || has_kw(&["crown", "mini", "ring", "jewelry", "button", "detail"])
+        || (bbox_x.max(bbox_y).max(bbox_z) <= 45.0 && is_stepped_top)
+        || has_kw(&[
+            "crown", "mini", "ring", "jewelry", "button", "detail", "lettering", "text", "engraving",
+        ])
     {
         reasons.push(format!(
             "Fine-detail part/kit (min_feature≈{:.1}mm, {body_count} bodies, Z={bbox_z:.1}mm)",
@@ -2443,7 +2464,8 @@ fn build_recommendations(
                 }
             }
             Archetype::KeychainFlat => {
-                if thin_features.estimated_min_feature_mm <= 1.4
+                if is_stepped_top
+                    || thin_features.estimated_min_feature_mm <= 1.4
                     || (color_analysis.z_overlap_spans_mm > 0.0
                         && color_analysis.z_overlap_spans_mm <= 1.2)
                 {
@@ -2854,9 +2876,13 @@ fn analyze_loaded(
         .map(|&(bx0, bx1, by0, by1, bz0, bz1)| (bx0, bx1, by0, by1, bz0 - gz_min, bz1 - gz_min))
         .collect();
 
-    // Unified 2.5D spatial column grid
+    // Reject obvious unit mistakes before converting to indices. Scale the
+    // cell with the model so the hit grid stays near 200 × 200 even for large files.
+    if ![bbox_x, bbox_y, bbox_z].iter().all(|n| (0.0..=10_000.0).contains(n)) {
+        return Err("Mesh dimensions exceed 10 m; check model units (expected mm).".into());
+    }
     let max_xy = bbox_x.max(bbox_y).max(1.0);
-    let cell = (max_xy / 200.0).clamp(0.4, 1.0);
+    let cell = (max_xy / 200.0).max(0.4);
     let inv_cell = 1.0 / cell;
     let nx = ((bbox_x * inv_cell).ceil() as usize + 1).max(1);
     let ny = ((bbox_y * inv_cell).ceil() as usize + 1).max(1);
@@ -3045,7 +3071,13 @@ fn analyze_loaded(
         .filter(|&(_, &area)| area >= sig_thresh)
         .map(|(&z_bin, _)| z_bin as f64 * 0.5)
         .collect();
-    let is_stepped_top = significant_plateaus.len() >= 2
+    // A raised letter may be smaller than the significant-plateau cutoff and
+    // completely hidden by its base in the XY projection.
+    let raised_detail = flat_top_zmax_mm2 >= 1.0 && flat_top_ratio < 0.15
+        && z_plateau_bins.iter().any(|(&bin, &area)| {
+            area >= 0.5 * footprint_area_mm2 && bin as f64 * 0.5 <= bbox_z - 0.5
+        });
+    let is_stepped_top = raised_detail || significant_plateaus.len() >= 2
         && (significant_plateaus
             .iter()
             .copied()

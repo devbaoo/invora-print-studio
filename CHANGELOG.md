@@ -1,5 +1,12 @@
 # Changelog
 
+## 0.10.0 - Adaptive presets and print quotes
+
+- Choose Auto, Quality, Balanced or Fast. Plain models can use thicker layers without applying speed shortcuts to joint walls. Detailed PLA figures keep the tuned automatic finish. STL and OBJ imports use their own geometry and names.
+- Recalculate estimates for the current profile and plate. Enter the total filament directly from your slicer (including support and purge) and the print time, or edit individual amounts. Clearing a value restores the estimate.
+- Include printer wear, labor, failed attempts and packaging. Compare rounded selling prices, fees and expected profit against a market price you enter. Adjust the defaults to match your shop; estimates are not a substitute for slicing.
+- Windows: choose the per-user setup program for a new installation or the portable executable to run without installing.
+
 ## 0.9.1 - Local waist cuts and upright heads
 
 - Combine a local plane picked on the model with surface seams in one preview and export. Keep the selected section flat and protect earlier joints. Full planes and painted patches remain separate.

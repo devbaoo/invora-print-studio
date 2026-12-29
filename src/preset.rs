@@ -1,4 +1,4 @@
-use crate::analyzer::{AnalysisReport, Archetype};
+use crate::analyzer::{detail_score, AnalysisReport, Archetype};
 use crate::installer::{
     format_preset_json_pretty, resolve_filament_base_id, resolve_inherits, CrealityEnv,
 };
@@ -307,8 +307,81 @@ pub enum ToggleOverride {
     Off,
 }
 
+/// What the user optimises for. `Auto` and `Balanced` follow the measured detail score;
+/// `Quality` shifts towards finer layers and `Fast` towards coarser, quicker ones.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Default, Serialize, Deserialize)]
+pub enum PrintIntent {
+    #[default]
+    Auto,
+    Quality,
+    Balanced,
+    Fast,
+}
+
+const LAYER_LADDER: [f64; 6] = [0.08, 0.12, 0.16, 0.20, 0.24, 0.28];
+
+/// Layer height for `Auto` requests: the analyzer's recommendation, moved along the ladder by
+/// how much detail the model really has and what the user wants. Only 0.4 mm nozzles are
+/// adjusted (the recommendation for other nozzles is already nozzle-scaled), and TPU,
+/// brackets, clickers and combs keep the recommendation unless the user explicitly asks for Fast.
+pub fn adaptive_layer_height(
+    recommended: f64,
+    archetype: Archetype,
+    score: f64,
+    intent: PrintIntent,
+    max_dim_mm: f64,
+    nozzle: f64,
+    mat_class: &str,
+) -> f64 {
+    let snapped = snap_layer_height(recommended).parse::<f64>().unwrap_or(recommended);
+    if (nozzle - 0.4).abs() > 0.01 || mat_class == "TPU" {
+        return snapped;
+    }
+    let Some(idx) = LAYER_LADDER.iter().position(|&l| (l - snapped).abs() < 1e-6) else {
+        return snapped;
+    };
+    let score_driven = matches!(
+        archetype,
+        Archetype::FunctionalCase | Archetype::FigurineTrophy | Archetype::Charm3d | Archetype::FineDetail
+    );
+    let steps: i32 = match intent {
+        PrintIntent::Auto | PrintIntent::Balanced => {
+            if !score_driven || score >= 0.25 {
+                0
+            } else if score < 0.15 && max_dim_mm >= 80.0 {
+                2
+            } else {
+                1
+            }
+        }
+        PrintIntent::Quality if score >= 0.75 || (score >= 0.5 && score_driven) => -1,
+        PrintIntent::Quality => 0,
+        PrintIntent::Fast => {
+            if matches!(archetype, Archetype::CombThinTeeth) {
+                0
+            } else if score < 0.35 {
+                2
+            } else if score < 0.65 {
+                1
+            } else {
+                0
+            }
+        }
+    };
+    // Fine layers (0.08) only for Quality on genuinely detailed models; very detailed models
+    // never go coarser than 0.16 unless the user chose Fast.
+    let floor = if intent == PrintIntent::Quality && score >= 0.75 { 0 } else { 1 };
+    let ceil = if intent != PrintIntent::Fast && score >= 0.65 { 2 } else { LAYER_LADDER.len() - 1 };
+    let target = (idx as i32 + steps).clamp(floor, ceil as i32) as usize;
+    // Never step the wrong way because of the clamp (e.g. already coarser than the cap).
+    let target = if steps > 0 { target.max(idx.min(ceil)) } else if steps < 0 { target.min(idx) } else { idx };
+    LAYER_LADDER[target]
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct PresetRequest {
+    #[serde(default)]
+    pub intent: PrintIntent,
     pub preset_name: Option<String>,
     pub printer: String,
     pub nozzle: String,
@@ -358,6 +431,7 @@ impl PresetRequest {
 impl Default for PresetRequest {
     fn default() -> Self {
         Self {
+            intent: PrintIntent::Auto,
             preset_name: None,
             printer: "SPARKX i7".to_string(),
             nozzle: "0.4".to_string(),
@@ -399,6 +473,8 @@ pub struct CompanionChecks {
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct EffectiveSummary {
     pub preset_name: String,
+    #[serde(default)]
+    pub nozzle: String,
     pub inherits: String,
     pub archetype: Archetype,
     pub material: Material,
@@ -416,6 +492,9 @@ pub struct EffectiveSummary {
     pub wall_sequence: String,
     pub infill_pattern: String,
     pub infill_density_pct: u32,
+    /// Actual process speeds, after applying user overrides.
+    #[serde(default)]
+    pub speeds_mm_s: BTreeMap<String, f64>,
     pub color_mode: String,
     pub estimated_swaps: u32,
 }
@@ -828,9 +907,30 @@ pub fn estimate_cost(
     };
     let total_cost_vnd = (total_g / 1000.0) * price_per_kg_vnd;
 
-    let extruded_vol_mm3 = ((part_g + support_g) / density) * 1000.0;
+    // The flow table describes a standard process. Approximate time by role,
+    // weighting inverse speeds (not speeds); support is a separate extrusion.
+    let [outer, inner, fill, top] = match mat_class {
+        "PLA-Silk" => [45., 75., 120., 50.],
+        "PETG" => [70., 115., 135., 55.],
+        "TPU" => [35., 45., 50., 35.],
+        _ => [75., 175., 200., 70.],
+    };
+    let time_ratio = |key: &str, reference: f64| {
+        let speed = effective.speeds_mm_s.get(key).copied().unwrap_or(reference);
+        (reference / speed).clamp(0.5, 100.0)
+    };
+    let outer_share = 1.0 / walls.max(1.0);
+    let wall_time = outer_share * time_ratio("outer_wall_speed", outer)
+        + (1.0 - outer_share) * time_ratio("inner_wall_speed", inner);
+    let shell_time = 0.8 * wall_time + 0.2 * time_ratio("top_surface_speed", top);
+    let shell_share = (shell_fraction / eff_fill).min(1.0);
+    let part_time = shell_share * shell_time
+        + (1.0 - shell_share) * time_ratio("sparse_infill_speed", fill);
+    let support_time = 0.8 * time_ratio("support_speed", 105.)
+        + 0.2 * time_ratio("support_interface_speed", 40.);
     let eff_flow = lookup_effective_flow(mat_class, lh);
-    let extrusion_minutes = (extruded_vol_mm3 / eff_flow) / 60.0;
+    let extrusion_minutes = (part_g * part_time + support_g * support_time) * 1000.0
+        / (density * eff_flow * 60.0);
     let cfs_swap_minutes = (color_swaps as f64 * 95.0) / 60.0;
     let total_print_minutes = 5.5 + extrusion_minutes + cfs_swap_minutes;
 
@@ -872,6 +972,61 @@ pub fn estimate_cost(
         total_cost_vnd: round_dec(total_cost_vnd, 0),
         cost_per_unit_vnd: round_dec(total_cost_vnd / batch as f64, 0),
         warnings,
+    }
+}
+
+/// Single estimate for meshes that have no slicer data (STL/OBJ, or a 3MF whose analysis failed).
+/// Analyses the geometry like a 3MF so layer height, walls, infill and support follow the same
+/// rules as the preset; only a mesh that cannot be analysed falls back to a flat volume heuristic.
+pub fn fallback_cost_estimate(parts: &[crate::mesh::PartMesh], req: &PresetRequest) -> CostEstimate {
+    let nozzle = req.nozzle.parse::<f64>().ok().filter(|n| n.is_finite() && *n > 0.0).unwrap_or(0.4);
+    if let Ok(a) = crate::analyzer::analyze_parts(parts, req.material.process_class(), nozzle, req.archetype_override) {
+        let price = req.price_per_kg_vnd.unwrap_or_else(|| req.material.default_price_per_kg_vnd());
+        if let Ok(b) = generate_process_preset(req, Some(&a), &CrealityEnv::default()) {
+            if let Some(mut est) = b.cost_estimate {
+                est.warnings.push("Mesh geometry analysed without slicer data".to_string());
+                est.total_cost_vnd = round_dec(est.total_g / 1000.0 * price, 0);
+                return est;
+            }
+        }
+    }
+    const FILL: f64 = 0.35;
+    let batch = req.batch_qty.max(1);
+    let lh = req
+        .layer_height
+        .as_mm_str()
+        .and_then(|s| s.parse::<f64>().ok())
+        .unwrap_or(0.20);
+    // Rejected meshes can contain dangling indices; volume_mm3 assumes valid faces.
+    let volume_cm3 = parts.iter()
+        .filter(|p| p.mesh.t.iter().flatten().all(|&i| (i as usize) < p.mesh.v.len()))
+        .map(|p| p.mesh.volume_mm3().abs())
+        .filter(|v| v.is_finite())
+        .sum::<f64>() / 1000.0;
+    let density = req.material.density_g_cm3();
+    let part_g = (volume_cm3 * FILL * density * batch as f64).max(0.5);
+    let flow = lookup_effective_flow(req.material.process_class(), lh);
+    let extrusion_minutes = volume_cm3 * 1000.0 * FILL * batch as f64 / flow / 60.0;
+    let total_print_minutes = 5.5 + extrusion_minutes;
+    let price = req.price_per_kg_vnd.unwrap_or_else(|| req.material.default_price_per_kg_vnd());
+    let total_cost_vnd = part_g / 1000.0 * price;
+    CostEstimate {
+        material: req.material.display_name().to_string(),
+        layer_height_mm: lh,
+        batch_qty: batch,
+        part_g: round_dec(part_g, 2),
+        support_g: 0.0,
+        purge_g: 0.0,
+        total_g: round_dec(part_g, 2),
+        per_unit_g: round_dec(part_g / batch as f64, 2),
+        waste_pct: 0.0,
+        extrusion_minutes: round_dec(extrusion_minutes, 1),
+        cfs_swap_minutes: 0.0,
+        total_print_minutes: round_dec(total_print_minutes, 1),
+        total_print_hours: round_dec(total_print_minutes / 60.0, 2),
+        total_cost_vnd: round_dec(total_cost_vnd, 0),
+        cost_per_unit_vnd: round_dec(total_cost_vnd / batch as f64, 0),
+        warnings: vec!["Mesh heuristic: geometry could not be analysed".to_string()],
     }
 }
 
@@ -1019,7 +1174,7 @@ pub fn generate_process_preset(
     analysis: Option<&AnalysisReport>,
     env: &CrealityEnv,
 ) -> Result<GeneratedPresetBundle, String> {
-    generate_with_stock_layer(req, analysis, env, None)
+    generate_with_stock_layer(req, analysis, env, None, false)
 }
 
 /// Stock SPARKX processes outside the standard 0.4 mm nozzle's layer menu.
@@ -1048,7 +1203,9 @@ pub fn generate_plate_preset(
     }) {
         return Err(invalid.into());
     }
-    let bundle = generate_with_stock_layer(req, Some(analysis), env, stock)?;
+    // The plate analyzer already raised this floor for the nozzle and joint roots.
+    // A deliberate wall edit still wins, but Fast must not silently undo the floor.
+    let bundle = generate_with_stock_layer(req, Some(analysis), env, stock, true)?;
     if bundle
         .preset
         .get("enable_prime_tower")
@@ -1067,6 +1224,7 @@ fn generate_with_stock_layer(
     analysis: Option<&AnalysisReport>,
     env: &CrealityEnv,
     stock: Option<&str>,
+    preserve_plate_walls: bool,
 ) -> Result<GeneratedPresetBundle, String> {
     let mat_class = req.material.process_class();
 
@@ -1096,23 +1254,47 @@ fn generate_with_stock_layer(
         .unwrap_or(20.0);
 
     // 3. Layer height
-    let figure_finish = req.auto_figure_finish(analysis);
-    let lh_str = if let Some(s) = stock.or_else(|| req.layer_height.as_mm_str()) {
+    let custom_layer = req.custom_overrides.iter().rev()
+        .find(|(key, _)| key.trim() == "layer_height")
+        .map(|(_, value)| value.trim());
+    let figure_finish = custom_layer.is_none() && req.auto_figure_finish(analysis)
+        && matches!(req.intent, PrintIntent::Auto | PrintIntent::Quality);
+    let score = analysis.map_or(0.5, detail_score);
+    let nozzle_mm = req.nozzle.parse::<f64>().unwrap_or(0.4);
+    let max_dim_mm = analysis.map_or(0.0, |a| a.bbox_mm.x.max(a.bbox_mm.y).max(a.bbox_mm.z));
+    let lh_str = if let Some(s) = stock.or(custom_layer).or_else(|| req.layer_height.as_mm_str()) {
         s.to_string()
     } else if figure_finish {
         "0.08".to_string()
-    } else if let Some(a) = analysis {
-        snap_layer_height(a.recommendations.layer_height)
     } else {
-        match archetype {
-            Archetype::FigurineTrophy | Archetype::FineDetail | Archetype::Charm3d => "0.12",
-            Archetype::CombThinTeeth
-            | Archetype::KeychainFlat
-            | Archetype::MechanismClicker
-            | Archetype::FunctionalCase => "0.16",
-            Archetype::StructuralBracket => "0.20",
+        let recommended = if let Some(a) = analysis {
+            a.recommendations.layer_height
+        } else {
+            match archetype {
+                Archetype::FigurineTrophy | Archetype::FineDetail | Archetype::Charm3d => 0.12,
+                Archetype::CombThinTeeth
+                | Archetype::KeychainFlat
+                | Archetype::MechanismClicker
+                | Archetype::FunctionalCase => 0.16,
+                Archetype::StructuralBracket => 0.20,
+            }
+        };
+        let adapted = adaptive_layer_height(
+            recommended, archetype, score, req.intent, max_dim_mm, nozzle_mm, mat_class,
+        );
+        let base = snap_layer_height(recommended);
+        if (adapted - base.parse::<f64>().unwrap_or(adapted)).abs() > 1e-6 {
+            let why = format!(
+                "Layer height {adapted:.2} mm chosen from detail score {score:.2} ({:?} intent) instead of {base} mm.",
+                req.intent
+            );
+            let why_vi = format!(
+                "Chiều cao lớp {adapted:.2} mm theo độ chi tiết {score:.2} (chế độ {:?}) thay vì {base} mm.",
+                req.intent
+            );
+            notices.push(PresetNotice::new("layer-adaptive", "auto", why, why_vi));
         }
-        .to_string()
+        format!("{adapted:.2}")
     };
     let lh_float = lh_str.parse::<f64>().unwrap_or(0.16);
 
@@ -1369,7 +1551,7 @@ fn generate_with_stock_layer(
         def_pat.to_string()
     };
 
-    let infill_density_pct = if let Some(d) = req.infill_density_override {
+    let mut infill_density_pct = if let Some(d) = req.infill_density_override {
         d
     } else if figure_finish {
         15
@@ -1378,6 +1560,24 @@ fn generate_with_stock_layer(
     } else {
         def_dens
     };
+
+    // Fast prints of plain models do not need a dense interior or a thick wall stack.
+    // Structural parts, clickers and combs keep their strength settings.
+    let lean_interior = req.intent == PrintIntent::Fast
+        && score < 0.5
+        && mat_class != "TPU"
+        && !matches!(
+            archetype,
+            Archetype::StructuralBracket | Archetype::MechanismClicker | Archetype::CombThinTeeth
+        );
+    if lean_interior {
+        if req.infill_density_override.is_none() {
+            infill_density_pct = infill_density_pct.min(10);
+        }
+        if !preserve_plate_walls && req.wall_loops_override.is_none() && wall_loops <= 3 {
+            wall_loops = 2;
+        }
+    }
 
     let wall_sequence = if wall_loops <= 2 || has_steep_overhangs {
         "inner wall/outer wall".to_string()
@@ -1414,7 +1614,7 @@ fn generate_with_stock_layer(
             format!("Lớp {lh_str} mm làm tăng thời gian in. Thử 0,16 hoặc 0,20 mm nếu không cần chi tiết nhỏ.")));
     }
 
-    let nozzle_f = req.nozzle.parse::<f64>().unwrap_or(0.4);
+    let nozzle_f = nozzle_mm;
     let printer_label = format!("{} {} nozzle", req.printer, req.nozzle);
     let (inherits_name, base_id) = resolve_inherits(
         &lh_str,
@@ -1722,8 +1922,25 @@ fn generate_with_stock_layer(
         init_inf_spd,
     ) = match mat_class {
         "PLA" | "PLA-Matte" => {
-            if archetype == Archetype::FineDetail
+            // Fast intent on a plain, large-ish part: highest PLA tier.
+            if lean_interior && part_height_mm < 120.0 && mat_class == "PLA" {
+                (
+                    "85",
+                    "75",
+                    "190",
+                    "220",
+                    "2500",
+                    "2500",
+                    "4200",
+                    "5000",
+                    "5",
+                    "6",
+                    if is_face_down_kc { "22" } else { "40" },
+                    if is_face_down_kc { "28" } else { "65" },
+                )
+            } else if archetype == Archetype::FineDetail
                 || (archetype == Archetype::FigurineTrophy && lh_float <= 0.12)
+                || (req.intent == PrintIntent::Quality && score >= 0.5)
             {
                 (
                     "60",
@@ -2128,16 +2345,33 @@ fn generate_with_stock_layer(
     let validation = validate_preset(&preset);
 
     let preset_json_pretty = format_preset_json_pretty(&preset)?;
-    let ironing_enabled = preset
-        .get("ironing_type")
-        .and_then(|v| v.as_str())
-        .map(|s| s != "no ironing")
-        .unwrap_or(false);
+    // Read back the same values the slicer receives, including custom overrides.
+    let get = |key: &str| preset.get(key).and_then(|value| {
+        value.as_str().or_else(|| value.get(0)?.as_str())
+    }).unwrap_or_default();
+    let ironing_enabled = !matches!(get("ironing_type"), "" | "no ironing");
+    let support_mode = if get("enable_support") != "1" {
+        "off"
+    } else {
+        match get("support_style") {
+            "snug" => "normal-snug",
+            "tree_slim" => "tree-slim",
+            "tree_hybrid" => "tree-hybrid",
+            _ => "tree-organic",
+        }
+    };
+    let speeds_mm_s = [
+        "outer_wall_speed", "inner_wall_speed", "sparse_infill_speed",
+        "top_surface_speed", "support_speed", "support_interface_speed",
+    ].into_iter().filter_map(|key| {
+        let speed = get(key).parse::<f64>().ok()?;
+        (speed.is_finite() && speed > 0.0).then(|| (key.to_string(), speed))
+    }).collect();
 
     let companion_checks = build_companion_checks(
         req.material,
         archetype,
-        &support_mode,
+        support_mode,
         sup_iface,
         &color_mode,
         estimated_swaps,
@@ -2148,24 +2382,34 @@ fn generate_with_stock_layer(
     );
 
     let effective = EffectiveSummary {
-        preset_name: full_name,
-        inherits: inherits_name,
+        preset_name: get("name").into(),
+        nozzle: req.nozzle.clone(),
+        inherits: get("inherits").into(),
         archetype,
         material: req.material,
         layer_height_mm: lh_str,
         part_height_mm,
         orientation_mode,
-        support_mode,
-        support_on_build_plate_only,
-        support_critical_regions_only,
-        brim_type,
-        brim_width_mm: brim_width,
-        iron_flat_top,
-        enable_scarf,
-        wall_loops,
-        wall_sequence,
-        infill_pattern,
-        infill_density_pct,
+        support_mode: support_mode.into(),
+        // Disabled support omits these keys; retain the user's placement choices.
+        support_on_build_plate_only: match get("support_on_build_plate_only") {
+            "" => support_on_build_plate_only,
+            value => value == "1",
+        },
+        support_critical_regions_only: match get("support_critical_regions_only") {
+            "" => support_critical_regions_only,
+            value => value == "1",
+        },
+        brim_type: get("brim_type").into(),
+        brim_width_mm: get("brim_width").parse().unwrap_or(0.),
+        iron_flat_top: ironing_enabled,
+        enable_scarf: get("seam_slope_type") != "none",
+        wall_loops: get("wall_loops").parse().unwrap_or(wall_loops),
+        wall_sequence: get("wall_sequence").into(),
+        infill_pattern: get("sparse_infill_pattern").into(),
+        infill_density_pct: get("sparse_infill_density").trim_end_matches('%')
+            .parse().unwrap_or(infill_density_pct),
+        speeds_mm_s,
         color_mode,
         estimated_swaps,
     };

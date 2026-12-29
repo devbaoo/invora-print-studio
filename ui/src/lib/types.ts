@@ -65,7 +65,10 @@ export interface PowerSettings {
   vat_pct: number;
 }
 
+export type PrintIntent = "Auto" | "Quality" | "Balanced" | "Fast";
+
 export interface PresetRequest {
+  intent: PrintIntent;
   preset_name: string | null;
   printer: string;
   nozzle: string;
@@ -94,6 +97,7 @@ export interface PresetRequest {
 }
 
 export const DEFAULT_PRESET_REQUEST: PresetRequest = {
+  intent: "Auto",
   preset_name: null,
   printer: "SPARKX i7",
   nozzle: "0.4",
@@ -126,6 +130,65 @@ export const DEFAULT_POWER_SETTINGS: PowerSettings = {
   tariff: "Tier3",
   vat_pct: 8,
 };
+
+/** Totals for the whole plate; `null` keeps the automatic number. */
+export interface CostOverrides {
+  /** Includes support and purge; takes precedence over both components. */
+  total_g: number | null;
+  model_g: number | null;
+  support_g: number | null;
+  hours: number | null;
+  price_per_kg: number | null;
+}
+
+export const DEFAULT_COST_OVERRIDES: CostOverrides = {
+  total_g: null,
+  model_g: null,
+  support_g: null,
+  hours: null,
+  price_per_kg: null,
+};
+
+export interface BusinessSettings {
+  machine_vnd_per_hour: number;
+  labor_vnd_per_hour: number;
+  labor_minutes: number;
+  failure_pct: number;
+  packaging_vnd: number;
+  /** Target margin as a share of the selling price. */
+  margin_pct: number;
+  platform_fee_pct: number;
+  market_price_vnd: number | null;
+}
+
+export const DEFAULT_BUSINESS_SETTINGS: BusinessSettings = {
+  machine_vnd_per_hour: 3000,
+  labor_vnd_per_hour: 30000,
+  labor_minutes: 10,
+  failure_pct: 5,
+  packaging_vnd: 3000,
+  margin_pct: 50,
+  platform_fee_pct: 0,
+  market_price_vnd: null,
+};
+
+export interface PricingBreakdown {
+  cost_per_unit_vnd: number;
+  price_low_vnd: number;
+  price_suggested_vnd: number;
+  price_high_vnd: number;
+  /** Achieved after rounding prices and deducting fees, not target percentages. */
+  margin_low_pct: number;
+  margin_pct: number;
+  margin_high_pct: number;
+  platform_fee_pct: number;
+  profit_per_unit_vnd: number;
+  market_price_vnd: number | null;
+  market_margin_pct: number | null;
+  market_profit_vnd: number | null;
+  suggested_above_market: boolean;
+  market_below_cost: boolean;
+}
 
 export interface CatalogItemDto {
   id: string;
@@ -160,6 +223,7 @@ export interface EnvironmentDto {
   slicer_path: string | null;
   solidcraft_path: string | null;
   evn_effective: string;
+  business?: BusinessSettings;
   catalog: CatalogItemDto[];
   samples: SampleFileDto[];
   app_version: string;
@@ -298,18 +362,34 @@ export interface SlicerMetrics {
 }
 
 export interface CostBreakdown {
+  /** Model + support + purge for the plate. */
   filament_g: number;
+  model_g?: number;
+  support_g?: number;
+  purge_g?: number;
   filament_vnd: number;
   kwh: number;
   power_vnd: number;
+  machine_vnd?: number;
+  labor_vnd?: number;
+  failure_vnd?: number;
+  packaging_vnd?: number;
+  /** Everything for the plate: material, power, machine, labour, failures, packaging. */
   total_vnd: number;
   per_unit_vnd: number;
   print_hours: number;
   vat_pct: number;
   watts: number;
   rate_vnd_per_kwh: number;
-  source: "Slicer" | "SlicerMetadata3mf" | "Calibrated" | "Estimate";
+  source: "Slicer" | "SlicerMetadata3mf" | "Calibrated" | "Estimate" | "Override";
   source_detail: string;
+  batch_qty?: number;
+  price_per_kg_vnd?: number;
+  pricing?: PricingBreakdown;
+  /** Automatic numbers before overrides, used as input placeholders. */
+  auto_model_g?: number;
+  auto_support_g?: number;
+  auto_hours?: number;
 }
 
 export interface LoadModelResponse {

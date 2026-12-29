@@ -2,8 +2,8 @@ mod ui;
 
 use serde_json::{json, Value};
 use invora_print_studio::{
-    analyze_3mf, compute_cost_breakdown, discover_slicer, parse_3mf_slicer_metadata,
-    slice_with_cli, CalibrationStore, CostBreakdown, CostEstimate, EvnTariff, PowerSettings,
+    analyze_3mf, compute_cost_breakdown, discover_slicer,
+    slice_with_cli, fallback_cost_estimate, CalibrationStore, CostBreakdown, EvnTariff, PowerSettings,
     PriceStore, EVN_TARIFF_EFFECTIVE, discover_creality_env, export_next_to_3mf, export_preset_json,
     generate_companion_filament_preset, generate_process_preset, install_filament_preset,
     install_process_preset, load_parts, split_parts, validate_preset_json_str, write_3mf, Archetype,
@@ -714,35 +714,13 @@ fn run_cost(args: &[String]) -> ExitCode {
 
         let is_mesh = file.extension().is_some_and(|e| e.eq_ignore_ascii_case("stl") || e.eq_ignore_ascii_case("obj"));
         if is_mesh {
-            // shortcut: flat shell+infill fill factor and flow, no slicing; upgrade by slicing the mesh.
-            const FILL: f64 = 0.35;
-            const FLOW_MM3_S: f64 = 9.2;
-            let vol: f64 = load_parts(&file)?.iter().map(|q| q.mesh.volume_mm3().abs()).sum();
-            let g = vol * FILL / 1000.0 * req.material.density_g_cm3() * req.batch_qty as f64;
-            let min = vol * FILL * req.batch_qty as f64 / FLOW_MM3_S / 60.0;
-            let est = CostEstimate {
-                material: req.material.display_name().into(),
-                layer_height_mm: 0.2,
-                batch_qty: req.batch_qty,
-                part_g: g,
-                support_g: 0.0,
-                purge_g: 0.0,
-                total_g: g,
-                per_unit_g: g / req.batch_qty as f64,
-                waste_pct: 0.0,
-                extrusion_minutes: min,
-                cfs_swap_minutes: 0.0,
-                total_print_minutes: min,
-                total_print_hours: min / 60.0,
-                total_cost_vnd: 0.0,
-                cost_per_unit_vnd: 0.0,
-                warnings: vec!["Heuristic estimate for mesh input (no slice)".into()],
-            };
+            let est = fallback_cost_estimate(&load_parts(&file)?, &req);
             return Ok(compute_cost_breakdown(
                 &est, req.material, req.price_per_kg_vnd, &PriceStore::load(), &CalibrationStore::load(), None, &power,
             ));
         }
-        let analysis = analyze_3mf(&file, req.material.process_class(), 0.4, None)?;
+        let nozzle = req.nozzle.parse::<f64>().ok().filter(|n| n.is_finite() && *n > 0.0).unwrap_or(0.4);
+        let analysis = analyze_3mf(&file, req.material.process_class(), nozzle, None)?;
         let bundle = generate_process_preset(&req, Some(&analysis), &discover_creality_env())?;
         let est = bundle.cost_estimate.clone().ok_or("no cost estimate produced")?;
 
@@ -753,7 +731,6 @@ fn run_cost(args: &[String]) -> ExitCode {
                 Err(e) => eprintln!("[WARN] slicer failed, falling back: {e}"),
             }
         }
-        let metrics = metrics.or_else(|| parse_3mf_slicer_metadata(&file));
         let b = compute_cost_breakdown(
             &est, req.material, req.price_per_kg_vnd, &PriceStore::load(), &CalibrationStore::load(), metrics.as_ref(), &power,
         );

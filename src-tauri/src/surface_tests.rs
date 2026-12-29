@@ -1,5 +1,5 @@
 use super::*;
-use invora_print_studio::JointSite;
+use invora_print_studio::{compute_cost_breakdown, CostSource, JointSite, LayerHeightChoice, PrintIntent, SupportModeOverride};
 
 fn seam() -> CutSpecDto {
     serde_json::from_value(serde_json::json!({
@@ -187,7 +187,19 @@ fn square_plane_preview_preserves_fit_when_export_requests_smoothing() {
             assert!((j.clearance_per_side_mm.unwrap() - gap).abs() < 0.001);
         }
         assert!(matches!(output.export_parts(true), std::borrow::Cow::Borrowed(_)));
-        assert!(!layout::analyze_plate(&output, &PresetRequest::default(), true, 0).unwrap().smooth);
+        assert!(output.plates.is_empty());
+        let mut st = source_state();
+        st.geometry.start_split(1, 12).unwrap();
+        st.geometry.publish(1, 12, output).unwrap();
+        let target = AnalysisTarget { result_id: 12, analysis_id: 1, plate_index: 0 };
+        let output = st.geometry.begin_analysis(target).unwrap();
+        let req = PresetRequest { intent: PrintIntent::Fast, ..Default::default() };
+        let data = layout::analyze_plate(&output, &req, true, 0).unwrap();
+        assert!(!data.smooth);
+        let dto = finish_analysis(&mut st, target, &req, &PowerSettings::default(), data).unwrap();
+        assert!(dto.bundle.effective.wall_loops >= 4, "Fast weakened a square peg root");
+        let edit = PresetRequest { wall_loops_override: Some(2), ..req };
+        assert_eq!(st.preset_for(&edit, Some(target)).unwrap().effective.wall_loops, 2);
     }
 }
 
@@ -655,6 +667,7 @@ fn waist_preset_matches_reopened_plate_and_uses_no_source_slicer_data() {
         current_file: Some(input.clone()),
         prices: PriceStore::default(),
         calibration: CalibrationStore::default(),
+        business: invora_print_studio::BusinessSettings::zero(),
         ..Default::default()
     };
     st.parts = load_colored_parts(&input)
@@ -669,7 +682,7 @@ fn waist_preset_matches_reopened_plate_and_uses_no_source_slicer_data() {
     st.slicer_metrics = parse_3mf_slicer_metadata(&input);
     let original = st.preset_for(&req, None).unwrap();
     assert_eq!(original.effective.layer_height_mm, "0.08");
-    let old_cost = compute_current_cost(&st, &req, &power, None);
+    let old_cost = st.preset_cost(&req, &power, None, &original, None).unwrap();
     // Ordered CAD knots from the real belt test in tests/surface_seams.rs.
     let belt = [
         [124.89049, 127.15267],
@@ -1051,7 +1064,7 @@ fn installation_confirms_the_exact_companion_and_process_paths_before_writing() 
     let err = install_confirmed(a, Some(b), &env, &[]).unwrap_err();
     let approved: Vec<PathBuf> =
         serde_json::from_str(err.strip_prefix("PRESET_EXISTS:").unwrap()).unwrap();
-    assert_eq!(approved, [existing.clone()]);
+    assert_eq!(approved.as_slice(), std::slice::from_ref(&existing));
     assert!(!dir.path().join("process/B.json").exists());
     std::fs::write(&late, b"other").unwrap();
     assert!(install_confirmed(a, Some(b), &env, &approved).is_err());
@@ -1226,4 +1239,159 @@ fn plate_preset_uses_compatible_stock_layers_and_rejects_unreserved_towers() {
                 .contains("Invalid layer"));
         }
     }
+}
+
+fn priced_state() -> AppState {
+    AppState {
+        prices: PriceStore::default(),
+        calibration: CalibrationStore::default(),
+        business: BusinessSettings::zero(),
+        env: CrealityEnv::default(),
+        ..Default::default()
+    }
+}
+
+fn embedded_metrics() -> SlicerMetrics {
+    SlicerMetrics { filament_g: 10.0, filament_mm: None, print_hours: 1.0, source_label: "slice_info.config".into() }
+}
+
+fn source_state() -> AppState {
+    let mut st = priced_state();
+    st.geometry.start_load(1).unwrap();
+    st.geometry.finish_load(1).unwrap();
+    st.parts = cube().to_vec();
+    st.analysis = Some(analyze_parts(&st.parts, "PLA", 0.4, None).unwrap());
+    st.current_file = Some("test.stl".into());
+    st
+}
+
+#[test]
+fn unverified_3mf_metrics_are_not_evidence_of_a_matching_profile() {
+    let mut st = source_state();
+    st.slicer_metrics = Some(embedded_metrics());
+    for req in [
+        PresetRequest::default(),
+        PresetRequest { layer_height: LayerHeightChoice::Lh020, ..Default::default() },
+        PresetRequest { support_mode: SupportModeOverride::TreeSlim, ..Default::default() },
+        PresetRequest { intent: PrintIntent::Fast, ..Default::default() },
+        PresetRequest { infill_density_override: Some(30), ..Default::default() },
+    ] {
+        let bundle = st.preset_for(&req, None).unwrap();
+        let c = st.preset_cost(&req, &PowerSettings::default(), None, &bundle, None).unwrap();
+        assert_eq!(c.source, CostSource::Estimate, "{req:?}");
+    }
+}
+
+#[test]
+fn state_overrides_and_shop_costs_reach_only_the_selected_quote() {
+    let mut st = source_state();
+    let power = PowerSettings::default();
+    let req = PresetRequest::default();
+    st.business = BusinessSettings { packaging_vnd: 5_000.0, margin_pct: 50.0, ..BusinessSettings::zero() };
+    let overrides = CostOverrides { support_g: Some(40.0), ..Default::default() };
+    let c = st.set_cost_inputs(None, &req, &power, overrides, st.business).unwrap();
+    assert_eq!(c.source, CostSource::Override);
+    assert_eq!(c.support_g, 40.0);
+    assert_eq!(c.packaging_vnd, 5_000.0);
+    assert!(c.pricing.price_suggested_vnd > c.per_unit_vnd);
+    let doubled = PresetRequest { batch_qty: 2, ..req.clone() };
+    let bundle = st.preset_for(&doubled, None).unwrap();
+    let cost = st.preset_cost(&doubled, &power, None, &bundle, None).unwrap();
+    assert_eq!(cost.source, CostSource::Estimate);
+    let invalid = BusinessSettings { margin_pct: 90., platform_fee_pct: 10., ..st.business };
+    assert!(st.set_cost_inputs(None, &req, &power, CostOverrides::default(), invalid).is_err());
+    assert_eq!(st.business.margin_pct, 50.);
+
+    st.geometry.start_split(1, 42).unwrap();
+    st.geometry.publish(1, 42, split_cube_plates().1).unwrap();
+    for (analysis_id, plate_index) in [(1,0), (2,1), (3,0)] {
+        let target = AnalysisTarget { result_id: 42, analysis_id, plate_index };
+        let output = st.geometry.begin_analysis(target).unwrap();
+        let data = layout::analyze_plate(&output, &req, false, plate_index).unwrap();
+        let dto = finish_analysis(&mut st, target, &req, &power, data).unwrap();
+        if analysis_id == 3 {
+            assert_eq!(dto.cost.source, CostSource::Override);
+            assert_eq!(dto.cost.filament_g, 70.0);
+        } else {
+            assert_eq!(dto.cost.source, CostSource::Estimate);
+        }
+        let values = CostOverrides { total_g: Some(70. + plate_index as f64), ..Default::default() };
+        st.set_cost_inputs(Some(target), &req, &power, values, st.business).unwrap();
+    }
+    let stale = AnalysisTarget { result_id: 42, analysis_id: 1, plate_index: 0 };
+    assert!(st.set_cost_inputs(Some(stale), &req, &power, overrides, st.business).is_err());
+    let bundle = st.preset_for(&req, None).unwrap();
+    assert_eq!(st.preset_cost(&req, &power, None, &bundle, None).unwrap().support_g, 40.);
+    let reset = st.set_cost_inputs(None, &req, &power, CostOverrides::default(), st.business).unwrap();
+    assert_eq!(reset.source, CostSource::Estimate);
+}
+
+#[test]
+fn source_mesh_names_and_local_costs_survive_preset_edits_not_model_changes() {
+    let dir = tempfile::tempdir().unwrap();
+    let state = Mutex::new(priced_state());
+    let req = PresetRequest { intent: PrintIntent::Fast, ..Default::default() };
+    for (id, stem) in [(1, "Alpha"), (2, "Beta")] {
+        let path = if id == 1 {
+            let path = dir.path().join(format!("{stem}.stl"));
+            invora_print_studio::write_stl_binary(&path, &cube()[0].mesh).unwrap();
+            path
+        } else {
+            let path = dir.path().join(format!("{stem}.obj"));
+            std::fs::write(&path, "v 0 0 0\nv 40 0 0\nv 0 40 0\nv 0 0 40\nf 1 3 2\nf 1 2 4\nf 2 3 4\nf 1 4 3\n").unwrap();
+            path
+        };
+        state.lock().unwrap().geometry.start_load(id).unwrap();
+        tauri::async_runtime::block_on(load_geometry(
+            path.display().to_string(), PresetRequest::default(), PowerSettings::default(),
+            id, CrealityEnv::default(), &state,
+        )).unwrap();
+        let mut st = state.lock().unwrap();
+        let bundle = st.checked_preset(&req, None).unwrap();
+        assert!(bundle.effective.preset_name.contains(stem), "{}", bundle.effective.preset_name);
+        assert_eq!(st.business.market_price_vnd, None);
+        assert!(st.cost_overrides.is_empty());
+        st.business.market_price_vnd = Some(50_000.);
+        st.cost_overrides.insert(quote_key(None, 1), CostOverrides { hours: Some(4.), ..Default::default() });
+    }
+}
+
+#[test]
+fn changing_a_source_preset_rejects_old_live_metrics() {
+    let mut st = source_state();
+    let req = PresetRequest { layer_height: LayerHeightChoice::Lh016, ..Default::default() };
+    let power = PowerSettings::default();
+    let bundle = st.preset_for(&req, None).unwrap();
+    let metrics = SlicerMetrics {
+        source_label: invora_print_studio::slicer::LIVE_SLICE_LABEL.into(),
+        ..embedded_metrics()
+    };
+    let first = st.begin_slice(&req, &bundle);
+    let second = st.begin_slice(&req, &bundle);
+    assert!(st.finish_slice(first, metrics.clone()).is_err());
+    st.finish_slice(second, metrics.clone()).unwrap();
+    let price_edit = PresetRequest { price_per_kg_vnd: Some(135_000.), ..req.clone() };
+    let repriced = st.preset_for(&price_edit, None).unwrap();
+    let c = st.preset_cost(&price_edit, &power, None, &repriced, None).unwrap();
+    assert_eq!((c.source, c.filament_g), (CostSource::Slicer, 10.));
+    let old = st.begin_slice(&req, &bundle);
+    let state = Mutex::new(st);
+    for changed in [
+        PresetRequest { layer_height: LayerHeightChoice::Lh020, ..req.clone() },
+        PresetRequest { support_mode: SupportModeOverride::TreeSlim, ..req.clone() },
+        PresetRequest { material: Material::Petg, ..req.clone() },
+        PresetRequest { nozzle: "0.6".into(), ..Default::default() },
+    ] {
+        let (_, cost, report) = tauri::async_runtime::block_on(generate_profile(
+            1, None, changed.clone(), PowerSettings::default(), &state,
+        )).unwrap();
+        assert_eq!(cost.source, CostSource::Estimate, "{changed:?}");
+        let expected = analyze_parts(&cube(), changed.material.process_class(), changed.nozzle.parse().unwrap(), None).unwrap();
+        assert_eq!(serde_json::to_value(report.unwrap().recommendations).unwrap(), serde_json::to_value(expected.recommendations).unwrap());
+    }
+    let mut st = state.lock().unwrap();
+    assert!(st.finish_slice(old, metrics.clone()).is_err());
+    let stale = st.begin_slice(&req, &bundle);
+    st.geometry.start_load(2).unwrap();
+    assert!(st.finish_slice(stale, metrics).is_err());
 }

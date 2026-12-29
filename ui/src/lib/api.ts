@@ -1,12 +1,16 @@
+import { DEFAULT_BUSINESS_SETTINGS, DEFAULT_COST_OVERRIDES } from "./types.ts";
 import type { StrokeIntent } from './splitSession';
 import type { Destinations } from './plateLayout';
 import { Channel, invoke } from "@tauri-apps/api/core";
 import { open as openDialog, save as saveDialog } from "@tauri-apps/plugin-dialog";
 import type {
   ActionOutcomeDto,
+  AnalysisReport,
   ColorSplitRequestDto,
   ColorSplitResponseDto,
+  BusinessSettings,
   CostBreakdown,
+  CostOverrides,
   CutSpecDto,
   EnvironmentDto,
   GeneratedPresetBundle,
@@ -119,9 +123,13 @@ export async function loadModel(
   power: PowerSettings,
 ): Promise<LoadModelResponse> {
   const requestId = latestLoad = nextRevision();
+  if (!isTauriRuntime()) {
+    demoOverrides.clear();
+    demoBusiness = { ...demoBusiness, market_price_vnd: null };
+  }
   const result = isTauriRuntime()
     ? previewPacket<LoadModelResponse>(await invoke<ArrayBuffer>("load_model", { path, req, power, requestId }))
-    : buildMockLoadResponse(path);
+    : buildMockLoadResponse(path, req, power);
   if (requestId !== latestLoad) throw staleResult();
   modelId = requestId;
   return result;
@@ -147,18 +155,25 @@ export async function analyzeSplit(
   return data;
 }
 
+/** Use the analyzed geometry, not the file extension, to decide whether a preset is available. */
+export async function refreshSource(model: LoadModelResponse, req: PresetRequest, power: PowerSettings) {
+  if (model.analysis) return generatePreset(req, power);
+  return [null, await computeCost(req, power, null), null] as const;
+}
+
+type PresetResponse = [GeneratedPresetBundle, CostBreakdown, (AnalysisReport | null)?];
 export async function generatePreset(
   req: PresetRequest,
   power: PowerSettings,
   resultId?: number | null,
   plateIndex = 0,
-): Promise<[GeneratedPresetBundle, CostBreakdown]> {
+): Promise<PresetResponse> {
   const target = presetTarget(resultId, plateIndex);
   if (!isTauriRuntime()) {
-    const r = buildMockLoadResponse("Goku+bust.3mf");
+    const r = buildMockLoadResponse("Goku+bust.3mf", req, power);
     return [r.bundle!, r.cost];
   }
-  const response = await invoke<[GeneratedPresetBundle, CostBreakdown]>("generate_preset_cmd", { req, power, target });
+  const response = await invoke<PresetResponse>("generate_preset_cmd", { modelId, req, power, target });
   if (target && (target.analysis_id !== analysisId || target.result_id !== revision)) throw staleResult();
   return response;
 }
@@ -483,6 +498,66 @@ export async function exportSplit(
   return invoke<ActionOutcomeDto>("export_split_cmd", { outPath, launchSolidcraft, smooth, resultId, plateIndex, overwrite:confirmedPaths.length > 0, confirmedPaths });
 }
 
+// Demo mode (no desktop runtime) mirrors the native cost model closely enough for the UI to be exercised.
+const demoOverrides = new Map<number, CostOverrides>();
+let demoBusiness = DEFAULT_BUSINESS_SETTINGS;
+
+function demoCost(req: PresetRequest, power: PowerSettings, priceOverride: number | null): CostBreakdown {
+  const watts = power.printer_watts;
+  const rate =
+    typeof power.tariff === "object"
+      ? power.tariff.Custom
+      : ({ Tier1: 1901, Tier2: 2289, Tier3: 2894, Tier4: 3456, Tier5: 3844, Commercial: 3117 }[power.tariff] ?? 2894);
+  const batch = Math.max(1, req.batch_qty);
+  const autoSupport = req.support_mode === "Off" ? 0 : 12 * batch;
+  const autoModel = 148.7 * batch;
+  const autoHours = (autoSupport ? 7.59 : 7) * batch;
+  const o = demoOverrides.get(batch) ?? DEFAULT_COST_OVERRIDES;
+  const model = o.model_g ?? autoModel;
+  const support = o.support_g ?? autoSupport;
+  const hours = o.hours ?? autoHours;
+  const grams = o.total_g ?? (model + support);
+  const price = o.price_per_kg ?? priceOverride ?? req.price_per_kg_vnd
+    ?? MOCK_ENV.catalog.find(item => item.material === req.material)?.current_vnd_per_kg ?? 165000;
+  const b = demoBusiness;
+  const filVnd = (grams / 1000) * price;
+  const kwh = (watts / 1000) * hours;
+  const powerVnd = kwh * rate * (1 + power.vat_pct / 100);
+  const machine = hours * b.machine_vnd_per_hour;
+  const failure = (filVnd + powerVnd + machine) * b.failure_pct / (100 - b.failure_pct);
+  const labor = (b.labor_minutes / 60) * b.labor_vnd_per_hour;
+  const packaging = b.packaging_vnd * batch;
+  const total = filVnd + powerVnd + machine + failure + labor + packaging;
+  const perUnit = total / batch;
+  const priceFor = (m: number) =>
+    Math.ceil(perUnit / (1000 - 10 * m - 10 * b.platform_fee_pct)) * 1000;
+  const low = Math.min(b.margin_pct, Math.max(10, b.margin_pct - 15));
+  const high = Math.max(b.margin_pct, Math.min(80, 99 - b.platform_fee_pct, b.margin_pct + 15));
+  const suggested = priceFor(b.margin_pct);
+  const net = (p: number) => p * (1 - b.platform_fee_pct / 100);
+  const market = b.market_price_vnd;
+  const achieved = (p: number) => p > 0 ? (net(p) - perUnit) / p * 100 : 0;
+  const overridden = o.total_g != null || o.model_g != null || o.support_g != null || o.hours != null;
+  return {
+    filament_g: grams, model_g: model, support_g: support, filament_vnd: filVnd, kwh, power_vnd: powerVnd,
+    machine_vnd: machine, labor_vnd: labor, failure_vnd: failure, packaging_vnd: packaging,
+    total_vnd: total, per_unit_vnd: perUnit, print_hours: hours, vat_pct: power.vat_pct, watts,
+    rate_vnd_per_kwh: rate, source: overridden ? "Override" : "Estimate",
+    source_detail: overridden ? "manual override" : "heuristic estimate",
+    batch_qty: batch, price_per_kg_vnd: price,
+    auto_model_g: autoModel, auto_support_g: autoSupport, auto_hours: autoHours,
+    pricing: {
+      cost_per_unit_vnd: perUnit, price_low_vnd: priceFor(low), price_suggested_vnd: suggested,
+      price_high_vnd: priceFor(high), margin_low_pct: achieved(priceFor(low)), margin_pct: achieved(suggested), margin_high_pct: achieved(priceFor(high)),
+      platform_fee_pct: b.platform_fee_pct, profit_per_unit_vnd: net(suggested) - perUnit,
+      market_price_vnd: market, market_margin_pct: market ? ((net(market) - perUnit) / market) * 100 : null,
+      market_profit_vnd: market ? net(market) - perUnit : null,
+      suggested_above_market: market != null && suggested > market,
+      market_below_cost: market != null && net(market) < perUnit,
+    },
+  };
+}
+
 export async function computeCost(
   req: PresetRequest,
   power: PowerSettings,
@@ -491,39 +566,43 @@ export async function computeCost(
   plateIndex = 0,
 ): Promise<CostBreakdown> {
   const target = presetTarget(resultId, plateIndex);
-  if (!isTauriRuntime()) {
-    const watts = power.printer_watts;
-    const rate =
-      typeof power.tariff === "object"
-        ? power.tariff.Custom
-        : ({ Tier1: 1901, Tier2: 2289, Tier3: 2894, Tier4: 3456, Tier5: 3844, Commercial: 3117 }[
-            power.tariff
-          ] ?? 2894);
-    const grams = 160.7 * req.batch_qty;
-    const hours = 7.59 * req.batch_qty;
-    const price = priceOverride ?? 165000;
-    const filVnd = (grams / 1000) * price;
-    const kwh = (watts / 1000) * hours;
-    const powerVnd = kwh * rate * (1 + power.vat_pct / 100);
-    const total = filVnd + powerVnd;
-    return {
-      filament_g: grams,
-      filament_vnd: filVnd,
-      kwh,
-      power_vnd: powerVnd,
-      total_vnd: total,
-      per_unit_vnd: total / req.batch_qty,
-      print_hours: hours,
-      vat_pct: power.vat_pct,
-      watts,
-      rate_vnd_per_kwh: rate,
-      source: "Estimate",
-      source_detail: "heuristic estimate",
-    };
-  }
+  if (!isTauriRuntime()) return demoCost(req, power, priceOverride);
   const response = await invoke<CostBreakdown>("compute_cost_cmd", { req, power, priceOverride, target });
   if (target && (target.analysis_id !== analysisId || target.result_id !== revision)) throw staleResult();
   return response;
+}
+
+/** Stores manual weights/hours and the shop-cost policy natively, then re-prices the open model. */
+export async function setCostInputs(
+  req: PresetRequest,
+  power: PowerSettings,
+  overrides: CostOverrides,
+  business: BusinessSettings,
+  resultId?: number | null,
+  plateIndex = 0,
+): Promise<CostBreakdown> {
+  const target = presetTarget(resultId, plateIndex);
+  if (!isTauriRuntime()) {
+    if (business.margin_pct + business.platform_fee_pct >= 100) throw new Error('Margin + fee must be below 100%.');
+    demoOverrides.set(req.batch_qty, overrides);
+    demoBusiness = business;
+    return demoCost(req, power, null);
+  }
+  const source = modelId;
+  const result = await invoke<CostBreakdown>("set_cost_inputs_cmd", { modelId, target, req, power, overrides, business });
+  if (source !== modelId || (target && (target.analysis_id !== analysisId || target.result_id !== revision))) throw staleResult();
+  return result;
+}
+
+/** Feeds a finished print's real grams/hours into the estimator's calibration. */
+export async function recordActual(
+  req: PresetRequest,
+  power: PowerSettings,
+  actualG: number,
+  actualHours: number,
+): Promise<CostBreakdown> {
+  if (!isTauriRuntime()) return demoCost(req, power, null);
+  return invoke<CostBreakdown>("record_actual_cmd", { modelId, req, power, actualG, actualHours });
 }
 
 export async function runSlicer(
@@ -635,6 +714,7 @@ const MOCK_ENV: EnvironmentDto = {
   slicer_path: null,
   solidcraft_path: "C:\\Program Files\\SolidCraft\\solidcraft.exe",
   evn_effective: "2026-11-01 (Decision 2892/QD-BCT)",
+  business: DEFAULT_BUSINESS_SETTINGS,
   catalog: [
     { id: "Petg", material: "Petg", name: "PETG basic", min_vnd_per_kg: 110000, default_vnd_per_kg: 120000, max_vnd_per_kg: 130000, current_vnd_per_kg: 120000 },
     { id: "PetgSilk", material: "PetgSilk", name: "PETG silk", min_vnd_per_kg: 110000, default_vnd_per_kg: 120000, max_vnd_per_kg: 130000, current_vnd_per_kg: 120000 },
@@ -654,10 +734,10 @@ const MOCK_ENV: EnvironmentDto = {
     { name: "Goku+bust.3mf", path: "demo://Goku+bust.3mf", ext: "3mf", size_mb: 14.2 },
     { name: "Comb_Gia_Han.3mf", path: "demo://Comb_Gia_Han.3mf", ext: "3mf", size_mb: 2.1 },
   ],
-  app_version: "0.4.1",
+  app_version: "0.10.0",
 };
 
-function buildMockLoadResponse(path: string): LoadModelResponse {
+function buildMockLoadResponse(path: string, req: PresetRequest, power: PowerSettings): LoadModelResponse {
   const fileName = path.split(/[\\/]/).pop() || "Goku+bust.3mf";
   const positions = [
     ...makeDemoBox(0, 0, 0, 32, 34, 28),
@@ -668,7 +748,7 @@ function buildMockLoadResponse(path: string): LoadModelResponse {
     file_path: path,
     file_name: fileName,
     color_count: path.toLowerCase().includes("dog") ? 2 : 1,
-    is_3mf: true,
+    is_3mf: path.toLowerCase().endsWith(".3mf"),
     mesh_summary: {
       part_count: 1,
       total_triangles: 148200,
@@ -725,20 +805,7 @@ function buildMockLoadResponse(path: string): LoadModelResponse {
     },
     bundle_error: null,
     slicer_metrics: null,
-    cost: {
-      filament_g: 160.7,
-      filament_vnd: 26519,
-      kwh: 1.14,
-      power_vnd: 3558,
-      total_vnd: 30077,
-      per_unit_vnd: 30077,
-      print_hours: 7.59,
-      vat_pct: 8,
-      watts: 150,
-      rate_vnd_per_kwh: 2894,
-      source: "Estimate",
-      source_detail: "heuristic estimate",
-    },
+    cost: demoCost(req, power, null),
     preview_parts: [
       {
         name: "Goku_Bust",
