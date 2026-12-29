@@ -11,7 +11,51 @@ use std::collections::{HashMap, HashSet};
 pub enum JointKind {
     TaperedPeg,
     KeyedPeg,
+    SquarePeg,
+    SquarePegAuto,
     Dovetail,
+}
+
+impl JointKind {
+    pub fn is_square(self) -> bool {
+        matches!(self, Self::SquarePeg | Self::SquarePegAuto)
+    }
+
+    /// Resolve the per-side gap after the final flat-to-flat size is known.
+    pub fn clearance_per_side(self, half_width: f64, manual: f64) -> f64 {
+        if self == Self::SquarePegAuto { square_gap(2. * half_width) } else { manual }
+    }
+}
+
+pub(crate) fn square_gap(width_mm: f64) -> f64 {
+    (0.12 + (width_mm - 6.) * 0.005).clamp(0.12, 0.15)
+}
+
+// A shallow flare on the socket side frees the innermost landing without moving the rim.
+pub(crate) const RELIEF: f64 = 0.08;
+pub(crate) const LAND: f64 = 0.45;
+
+/// Half width between opposing flats, not the radius to a corner. Scale the tip
+/// rather than insetting short corner edges until they reverse on tiny pegs.
+pub(crate) fn square_outline(r: f64) -> Vec<DVec2> {
+    let s = 0.82 * r;
+    [(r, s), (s, r), (-s, r), (-r, s), (-r, -s), (-s, -r), (s, -r), (r, -s)]
+        .map(|(x,y)| DVec2::new(x,y)).to_vec()
+}
+
+pub(crate) fn square_reach(r: f64, gap: f64) -> f64 {
+    crate::seam_seat::offset(&square_outline(r), gap + LAND)[0].length()
+}
+
+/// Resolve clearance again after any reduction in the available width.
+pub(crate) fn fit_square(kind: JointKind, manual: f64, available: f64, mut r: f64) -> Option<(f64, f64, f64)> {
+    loop {
+        let gap = kind.clearance_per_side(r, manual);
+        let reach = square_reach(r, gap);
+        if reach <= available && r >= 1.5 { return Some((r, gap, reach)); }
+        if r <= 1.5 { return None; }
+        r = (r - 0.05).max(1.5);
+    }
 }
 
 #[derive(Clone, Copy, Debug)]
@@ -51,6 +95,7 @@ impl Default for SplitParams {
 pub struct JointSite {
     pub id: usize,
     pub center_3d: Vec3,
+    /// Half of the flat-to-flat width for square pegs.
     pub radius_mm: f32,
     pub depth_mm: f32,
     pub wall_mm: f32,
@@ -731,7 +776,58 @@ pub(crate) fn dove_rings([_, h, _, ac, ch]: [f64; 5], is_b: bool) -> [(f64, f64,
     }
 }
 
-/// Pick peg sites in one cap island and size them so the socket keeps `min_wall` at 3 depths.
+/// A square socket needs an uninterrupted wall, including its floor and
+/// relieved lip. Test the actual socket against the skin, not a few slices.
+pub(crate) fn square_sites(mesh: &Mesh, o: Vec3, ax: [Vec3; 3], centers: &[DVec2], ir: f64, p: &SplitParams, depth: (f64, f64)) -> Option<Vec<Joint2>> {
+    let mw = p.min_wall as f64;
+    let manual = p.radial_clear as f64;
+    if !(mw.is_finite() && mw > 0. && p.chamfer >= 0. && p.axial_clear > 0. && p.axial_clear <= 2.
+        && manual > 0. && manual <= 2. && depth.1 >= depth.0) { return None; }
+    let spacing = if centers.len() == 2 { (centers[0].distance(centers[1]) - mw) / 2. } else { f64::INFINITY };
+    let (mut r, _, _) = fit_square(p.joint, manual, (ir - mw).min(spacing), (0.35 * ir).clamp(2., 6.))?;
+    // Skin distance alone also accepts an entire socket outside a thin/recessed patch.
+    let [u, v, n] = ax.map(|d| d.as_dvec3());
+    let dir = (-n + u * 0.0113 + v * 0.0071).normalize();
+    for c in centers {
+        if !crate::seam_seat::inside(mesh, o.as_dvec3() + c.x * u + c.y * v, dir) { return None; }
+    }
+    loop {
+        let reach = square_reach(r, p.joint.clearance_per_side(r, manual));
+        let mut h = (1.5 * r).clamp(depth.0, depth.1);
+        if p.chamfer as f64 >= r.min(h) { return None; }
+        loop {
+            let mut sites = Vec::new();
+            for &c in centers {
+                let mut j = Joint2 { c, r, h, wall: ir - reach, kind: p.joint, ang: 0. };
+                let mut bore = Mesh::default();
+                shaft(&mut bore, o, ax, &j, p, false);
+                let triangles: Vec<_> = bore.t.iter().map(|t| t.map(|i| bore.v[i as usize].as_dvec3())).collect();
+                let skin = mesh.t.iter().map(|t| t.map(|i| mesh.v[i as usize].as_dvec3()));
+                j.wall = j.wall.min(crate::seam_seat::wall_distance(&triangles, skin));
+                if j.wall < mw { break; }
+                sites.push(j);
+            }
+            if sites.len() == centers.len() { return Some(sites); }
+            if h <= depth.0 { break; }
+            h = (h - 1.).max(depth.0);
+        }
+        if r <= 1.5 { return None; }
+        r = (r - 0.5).max(1.5);
+    }
+}
+
+/// Simpson integration is exact on each straight band (quadratic area).
+pub(crate) fn square_void(j: &JointSite, p: &SplitParams) -> f64 {
+    let (r, h, ch) = (j.radius_mm as f64, j.depth_mm as f64, p.chamfer as f64);
+    let gap = j.kind.clearance_per_side(r, p.radial_clear as f64);
+    let outline = square_outline(r);
+    let area = |d| loop_area(&crate::seam_seat::offset(&outline, d));
+    let lip = RELIEF * (area(gap) + 4. * area(gap + LAND / 2.) + area(gap + LAND)) / 6.;
+    let tip = ch * (loop_area(&outline) + 4. * loop_area(&square_outline(r - ch / 2.)) + loop_area(&square_outline(r - ch))) / 6.;
+    lip + (h + p.axial_clear as f64 - RELIEF) * area(gap) - (h - ch) * loop_area(&outline) - tip
+}
+
+/// Square sockets check every face; legacy profiles use three depth samples.
 pub(crate) fn place_joints(mesh: &Mesh, o: Vec3, ax: [Vec3; 3], outer: &[DVec2], cap: &[Seg], p: &SplitParams) -> Result<Vec<Joint2>, String> {
     let dove = p.joint == JointKind::Dovetail;
     let (lo, hi) = outer.iter().fold((outer[0], outer[0]), |(l, h), &q| (l.min(q), h.max(q)));
@@ -756,6 +852,10 @@ pub(crate) fn place_joints(mesh: &Mesh, o: Vec3, ax: [Vec3; 3], outer: &[DVec2],
     let (rc, ac, ch) = (p.radial_clear as f64, p.axial_clear as f64, p.chamfer as f64);
     // Two pegs first, then one centered peg if the pair cannot keep min_wall.
     'try_centers: for (centers, ir_eff) in tries {
+        if p.joint.is_square() {
+            if let Some(sites) = square_sites(mesh, o, ax, &centers, ir_eff, p, (4., 12.)) { return Ok(sites); }
+            continue;
+        }
         let r_max = if dove { (ir_eff - p.min_wall as f64 - ch) / DOVE_K - rc } else { ir_eff - p.min_wall as f64 - rc - ch };
         if r_max < 1.5 {
             continue;
@@ -793,12 +893,14 @@ pub(crate) fn place_joints(mesh: &Mesh, o: Vec3, ax: [Vec3; 3], outer: &[DVec2],
 pub(crate) fn shaft(m: &mut Mesh, o: Vec3, [u, w, n]: [Vec3; 3], j: &Joint2, p: &SplitParams, is_b: bool) -> Vec<(u32, DVec2)> {
     const N: usize = 32;
     let (rc, ac, ch) = (p.radial_clear as f64, p.axial_clear as f64, p.chamfer as f64);
+    let rc = j.kind.clearance_per_side(j.r, rc);
     let rs = j.r + rc;
     let dove = j.kind == JointKind::Dovetail;
     let jp = [j.r, j.h, rc, ac, ch];
     // (zt, e, z) per ring; round joints use (radius, z) as (e, z) with zt unused.
     let rings: [(f64, f64, f64); 3] = match (dove, is_b) {
         (true, _) => dove_rings(jp, is_b),
+        (false, false) if j.kind.is_square() => [(0., rc + LAND, 0.), (0., rc, -RELIEF), (0., rc, -(j.h + ac))],
         (false, true) => [(0.0, j.r, 0.0), (0.0, j.r, -(j.h - ch)), (0.0, j.r - ch, -j.h)],
         (false, false) => [(0.0, rs + ch, 0.0), (0.0, rs, -ch), (0.0, rs, -(j.h + ac))],
     };
@@ -810,13 +912,18 @@ pub(crate) fn shaft(m: &mut Mesh, o: Vec3, [u, w, n]: [Vec3; 3], j: &Joint2, p: 
     let n_pts = match (dove, is_b) {
         (true, true) => 4,
         (true, false) => 8,
+        _ if j.kind.is_square() => 8,
         _ => N,
     };
     let rot = DVec2::new(j.ang.cos(), j.ang.sin());
     for (zt, rad, z) in rings {
+        if j.kind.is_square() && is_b && ch == 0. && ids.len() == 2 { break; }
+        let square = j.kind.is_square().then(|| if is_b { square_outline(rad) } else { crate::seam_seat::offset(&square_outline(j.r), rad) });
         let ring = (0..n_pts)
             .map(|k| {
-                let q = if dove {
+                let q = if let Some(outline) = &square {
+                    j.c + outline[k]
+                } else if dove {
                     dovetail(j.c, j.ang, jp, is_b, zt, rad)[k]
                 } else {
                     let a = std::f64::consts::TAU * k as f64 / N as f64;
@@ -847,8 +954,9 @@ pub(crate) fn shaft(m: &mut Mesh, o: Vec3, [u, w, n]: [Vec3; 3], j: &Joint2, p: 
             tris.push([lo[k].0, hi[k1].0, hi[k].0]);
         }
     }
+    let end = ids.last().unwrap();
     for k in 0..n_pts {
-        tris.push([ctr, ids[2][k].0, ids[2][(k + 1) % n_pts].0]);
+        tris.push([ctr, end[k].0, end[(k + 1) % n_pts].0]);
     }
     m.t.extend(tris.into_iter().map(|[a, b, c]| if is_b { [a, c, b] } else { [a, b, c] }));
     ids.swap_remove(0)
@@ -1222,6 +1330,7 @@ pub(crate) fn split_with(mesh: &Mesh, params: &SplitParams, region: Option<(Vec3
         .iter()
         .map(|j| {
             let (r, h) = (j.radius_mm as f64, j.depth_mm as f64);
+            if j.kind.is_square() { return square_void(j, params); }
             if j.kind == JointKind::Dovetail {
                 // Simpson over each ring pair (area is quadratic in the interpolated offset), pocket minus rail.
                 let jp = [r, h, rc, ac, ch];
@@ -1252,6 +1361,24 @@ pub(crate) fn split_with(mesh: &Mesh, params: &SplitParams, region: Option<(Vec3
         if j.kind == JointKind::Dovetail {
             // The pocket wall is the rail wall offset by rc and the floor sits ac below the tip, by construction.
             (radial, axial) = (radial.min(params.radial_clear), axial.min(params.axial_clear));
+            continue;
+        }
+        if j.kind.is_square() {
+            // Width along a face normal, not the longer corner-to-centre distance.
+            let [u, v, _] = plane_basis(n);
+            let gap = j.kind.clearance_per_side(j.radius_mm as f64, rc) as f32;
+            let bounds = |m: &Mesh| {
+                m.v.iter().map(|q| *q - j.center_3d)
+                    .map(|q| (q.dot(u).abs().max(q.dot(v).abs()), -q.dot(n)))
+                    .filter(|&(w, z)| z > 0.001 && z <= j.depth_mm + params.axial_clear + 0.001 && w <= j.radius_mm + gap + 0.001)
+                    .fold((0f32, 0f32), |(w,z), (x,y)| (w.max(x), z.max(y)))
+            };
+            let ((wa, za), (wb, zb)) = (bounds(&part_a), bounds(&part_b));
+            if (wa - wb - gap).abs() > 0.001 || (za - zb - params.axial_clear).abs() > 0.001 {
+                return Err("Square joint dimensions failed verification".into());
+            }
+            radial = radial.min(wa - wb);
+            axial = axial.min(za - zb);
             continue;
         }
         let reach = j.radius_mm;
@@ -2504,6 +2631,50 @@ mod tests {
     }
 
     #[test]
+    fn square_gap_is_per_side_and_clamped() {
+        assert_eq!(square_gap(3.), 0.12);
+        assert_eq!(square_gap(6.), 0.12);
+        assert!((square_gap(9.) - 0.135).abs() < 1e-12);
+        assert_eq!(square_gap(12.), 0.15);
+        assert_eq!(square_gap(16.), 0.15);
+    }
+
+    #[test]
+    fn square_oblique_pair_or_manual_fit_has_a_real_end_gap() {
+        let m = boxm(Vec3::splat(-32.), Vec3::splat(32.));
+        let n = tilt(22., Vec3::X);
+        for kind in [JointKind::SquarePegAuto, JointKind::SquarePeg] {
+            let pair = split_ok(&m, Vec3::ZERO, n, kind);
+            let r = pair.report;
+            assert_eq!(r.joints.len(), 2);
+            assert!(r.min_measured_wall_mm >= 1.6 && r.volume_error_pct < 0.001);
+            let gap = if kind == JointKind::SquarePegAuto { square_gap(2. * r.joints[0].radius_mm as f64) as f32 } else { 0.20 };
+            assert!((r.measured_radial_clear_mm - gap).abs() < 1e-4);
+            for j in r.joints {
+                let depth = |m: &Mesh| m.v.iter().map(|v| *v - j.center_3d)
+                    .filter(|q| q.length() < 15.).map(|q| -q.dot(n)).reduce(f32::max).unwrap();
+                assert!((depth(&pair.part_a) - depth(&pair.part_b) - 0.25).abs() < 1e-4);
+            }
+        }
+    }
+
+    #[test]
+    fn square_sites_reject_a_recess_entirely_beyond_the_back_wall() {
+        let m = boxm(Vec3::ZERO, Vec3::splat(40.));
+        let p = SplitParams { joint: JointKind::SquarePegAuto, ..Default::default() };
+        let sites = square_sites(&m, Vec3::new(20., 20., -3.), [Vec3::X, Vec3::Y, Vec3::Z], &[DVec2::ZERO], 10., &p, (2.5, 4.));
+        assert!(sites.is_none());
+    }
+
+    #[test]
+    fn square_refuses_a_thin_socket_floor_even_between_sampled_slices() {
+        let mode = SplitMode::ManualPlane { origin: Vec3::ZERO, normal: Vec3::Z };
+        let p = SplitParams { mode, joint: JointKind::SquarePegAuto, ..Default::default() };
+        let m = boxm(Vec3::new(-10., -10., -5.), Vec3::splat(10.));
+        assert!(split(&m, &p).is_err());
+    }
+
+    #[test]
     fn steep_oblique_cylinder_all_joints_watertight() {
         let c = cylinder().mesh;
         for joint in [JointKind::TaperedPeg, JointKind::KeyedPeg, JointKind::Dovetail] {
@@ -2640,6 +2811,23 @@ mod tests {
             },
             normals: vec![Vec3::Z; points.len()],
             points,
+        }
+    }
+
+    #[test]
+    fn square_contour_reports_the_computed_gap_and_rejects_unsafe_recesses() {
+        for (height, radius, safe) in [(40., 10., true), (40., 3., false), (9., 10., false)] {
+            let m = boxm(Vec3::ZERO, Vec3::new(40., 40., height));
+            let mut cc = circle_cut(Vec3::new(20., 20., height), radius);
+            cc.spec.joint = JointKind::SquarePegAuto;
+            cc.spec.min_wall = 1.6;
+            cc.spec.axial_clear = 0.25;
+            let result = split_contour_cut(&m, &cc);
+            if !safe { assert!(result.is_err()); continue; }
+            let r = result.unwrap().report;
+            assert!(r.watertight_a && r.watertight_b && r.min_measured_wall_mm >= 1.6);
+            assert!(r.volume_error_pct < 0.001 && r.clearance_void_mm3 > 0.);
+            assert!((r.measured_radial_clear_mm - 0.1238).abs() < 0.001);
         }
     }
 

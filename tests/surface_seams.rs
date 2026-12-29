@@ -2,7 +2,7 @@ use glam::Vec3;
 use invora_print_studio::{
     arrange_surface_parts, load_parts, split_multi_ex, suggest_surface_seams,
     surface_seam_from_points, surface_seam_from_stroke, surface_seam_from_strokes, write_3mf, Mesh,
-    MultiCutItem, PartMesh, SurfaceSeam,
+    JointKind, MultiCutItem, PartMesh, SurfaceSeam,
 };
 use std::path::PathBuf;
 
@@ -205,6 +205,7 @@ fn nested_loops_allow_whole_transfers_but_reject_socket_damage() {
         MultiCutItem::Seam(s)
     };
     let first = cut(35., 71);
+    assert!(matches!(&first, MultiCutItem::Seam(s) if s.spec.joint == JointKind::SquarePegAuto));
     let cuts = [first.clone(), cut(10., 14)];
     let result = split_multi_ex(&source, &cuts, false, BED).unwrap();
     assert_eq!(result.assembly_order, [2, 1]);
@@ -474,6 +475,7 @@ fn smart_draw_prefers_a_nearby_groove_but_not_a_distant_one() {
     for (z, r, expected) in [(0.5, 10.5, 0.), (5., 12., 5.)] {
         let points = [-10., -5., 0., 5., 10.].map(|x| Vec3::new(x, -r, z));
         let s = surface_seam_from_stroke(&source, &points, Vec3::Y).unwrap();
+        assert_eq!(s.spec.joint, JointKind::SquarePegAuto);
         assert!(
             (s.spec.origin.z - expected).abs() < 0.2,
             "{:?}",

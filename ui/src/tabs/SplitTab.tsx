@@ -165,12 +165,15 @@ function SplitEditor(p: SplitTabProps) {
         <h3>{t.joint}</h3>
         {selected && <label className="si-line">{t.style}
           <select value={selected.joint} onChange={e => onUpdateCut(selected.id, { joint: e.target.value as CutSpecDto['joint'] })}>
+            <option value="square_auto">{s.square} · {t.autoFit}</option>
+            <option value="square">{s.square} · {t.manualFit}</option>
             <option value="keyed">{s.keyed}</option>
             <option value="tapered">{s.tapered}</option>
             {!surface && <option value="dovetail">{s.dovetail}</option>}
           </select>
         </label>}
-        <Millimeters label={t.radial} lang={lang} value={params.radial_clear} min={0.1} max={0.45} onChange={radial_clear => onUpdateParams({ radial_clear })} />
+        {selected?.joint === 'square_auto' ? <p>{t.fitRange}</p> :
+          <Millimeters label={t.radial} lang={lang} value={params.radial_clear} min={0.1} max={0.45} onChange={radial_clear => onUpdateParams({ radial_clear })} />}
         <Millimeters label={t.axial} lang={lang} value={params.axial_clear} min={0.1} max={0.5} onChange={axial_clear => onUpdateParams({ axial_clear })} />
         {enabled > 1 && <p>{t.shared}</p>}
         <ToggleSwitch checked={params.arrange_plate} onChange={arrange_plate => onUpdateParams({ arrange_plate })} label={mode === 'surface' ? t.arrange : s.arrangeParts} />

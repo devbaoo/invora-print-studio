@@ -5,7 +5,7 @@ use crate::color_split::untangle_back;
 use crate::mesh::Mesh;
 use crate::splitter::{
     cap_polygon_with_joints, compact, cut_one, edges, in_poly, loop_area, pole, ContourCut, Joint2, JointKind, JointSite, Seg, SplitMode,
-    SplitParams, SplitReport, SplitResult,
+    square_sites, square_void, SplitParams, SplitReport, SplitResult,
 };
 use glam::{DVec2, Vec3};
 use std::collections::{HashMap, HashSet};
@@ -117,11 +117,12 @@ fn finish(
     p: &SplitParams,
 ) -> SplitResult {
     let (orig_volume_mm3, vol_a_mm3, vol_b_mm3) = (orig.volume_mm3(), part_a.volume_mm3(), part_b.volume_mm3());
-    // Approximate clearance void per joint (cylindrical, ignores chamfer).
+    // Only legacy profiles retain the cylindrical approximation.
     let (rc, ac) = (p.radial_clear as f64, p.axial_clear as f64);
     let clearance_void_mm3: f64 = joints
         .iter()
         .map(|j| {
+            if j.kind.is_square() { return square_void(j, p); }
             let (r, h) = (j.radius_mm as f64, j.depth_mm as f64);
             std::f64::consts::PI * ((r + rc).powi(2) * (h + ac) - r * r * h)
         })
@@ -143,7 +144,7 @@ fn finish(
             volume_error_pct: ((vol_a_mm3 + vol_b_mm3 + clearance_void_mm3) - orig_volume_mm3).abs() / orig_volume_mm3.max(1e-6) * 100.0,
             min_measured_wall_mm: joints.iter().map(|j| j.wall_mm).reduce(f32::min).unwrap_or(p.min_wall),
             cap_gap_mm,
-            measured_radial_clear_mm: p.radial_clear,
+            measured_radial_clear_mm: joints.iter().map(|j| j.kind.clearance_per_side(j.radius_mm as f64, rc) as f32).reduce(f32::min).unwrap_or(p.radial_clear),
             measured_axial_clear_mm: p.axial_clear,
             interlock_depth_mm: joints.iter().map(|j| j.depth_mm).fold(0.0, f32::max),
             joints,
@@ -658,7 +659,10 @@ pub(crate) fn run_contour_cut(mesh: &Mesh, contour: &ContourCut) -> Result<Split
     let need_ir = 1.5 + mw + rc + ch;
     let depth_cap = (recess - c.axial_clear - 1.2).max(0.0) as f64;
     let mut js: Vec<Joint2> = Vec::new();
-    if recess >= 4.0 + c.axial_clear && ir >= need_ir && depth_cap >= 2.5 {
+    if c.joint.is_square() {
+        js = square_sites(mesh, o_back, [u, w, n], &[cj], ir, &params, (2.5, depth_cap))
+            .ok_or("No room for square joint with required min_wall")?;
+    } else if recess >= 4.0 + c.axial_clear && ir >= need_ir && depth_cap >= 2.5 {
         let mut r = (0.35 * ir).clamp(1.5, 6.0).min(ir - mw - rc - ch);
         let h = (1.5 * r).clamp(2.5, depth_cap);
         let mut kind = c.joint;

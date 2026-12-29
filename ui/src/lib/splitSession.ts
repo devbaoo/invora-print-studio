@@ -35,6 +35,13 @@ export function matchesBasis(a: Basis, b: Basis) {
     a.req.printer === b.req.printer && a.req.nozzle === b.req.nozzle && a.req.archetype_override === b.req.archetype_override;
 }
 
+/** Both per-cut selection and shared fit changes retire the old preview before publication. */
+export function editFit<T>(previous: T, update: (value:T) => T, invalidate: () => void) {
+  const next = update(previous);
+  invalidate();
+  return next;
+}
+
 export function cutMode(cuts: CutSpecDto[]) {
   const enabled = cuts.filter(c => c.enabled);
   const seams = enabled.filter(c => c.stroke_kind === 'seam');

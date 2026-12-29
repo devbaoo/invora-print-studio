@@ -6,7 +6,7 @@ import { ask } from '@tauri-apps/plugin-dialog';
 import { initialPlateRequest, layerAllowed, needsRepack, plateMembers, plateOptions, promptDestinations, presetReceipt, rememberPlate, requiredMargin, resetWideBrims, reviewVisibility, writePreset, type PlateProfile } from './lib/plateLayout';
 import { splitCopy } from './lib/splitCopy';
 import { CanvasTools, ShortcutSearch } from "./components/StudioChrome";
-import { strokeIntent, strokeGeometry, createSplitSession, canExport, cutMode, inspectPair, toggleHidden, sourceStroke, withSourceStroke, leavesDraft, openInitialDocument } from "./lib/splitSession";
+import { editFit, strokeIntent, strokeGeometry, createSplitSession, canExport, cutMode, inspectPair, toggleHidden, sourceStroke, withSourceStroke, leavesDraft, openInitialDocument } from "./lib/splitSession";
 import { getCurrentWebview } from "@tauri-apps/api/webview";
 import {
   Calculator,
@@ -87,7 +87,7 @@ import { InstallTab } from "./tabs/InstallTab";
 const DEFAULT_SPLIT_PARAMS: SplitRequestDto = {
   mode: "auto",
   z_mm: 80,
-  joint: "tapered",
+  joint: "square_auto",
   radial_clear: 0.2,
   axial_clear: 0.25,
   chamfer: 0.6,
@@ -126,7 +126,7 @@ export function App() {
   const [sourceBusy, setSourceBusy] = useState(false);
   const [pointMoveReq, setPointMoveReq] = useState<{deltaMm:number;seq:number} | null>(null);
   const [showJoints, setShowJoints] = useState(true);
-  const [exportSmooth, setExportSmooth] = useState(true);
+  const [smoothRequested, setExportSmooth] = useState(true);
   const [env, setEnv] = useState<EnvironmentDto | null>(null);
 
   const [req, setReq] = useState<PresetRequest>(DEFAULT_PRESET_REQUEST);
@@ -183,6 +183,7 @@ export function App() {
   const drawing = tool === 'brush' || tool === 'seam';
   const draftActive = drawing && brushDraft.hasStrokes;
   const joints = useMemo(() => splitResult?.reports.flatMap(r => r.joints) ?? [], [splitResult]);
+  const exportSmooth = smoothRequested && !joints.some(j => j.kind === 'square' || j.kind === 'square_auto');
   const exportReady = !splitting && !loading && !draftActive && canExport(splitResult,
     resultIsSurface ? cutSpecs.filter(c => c.enabled && c.stroke_kind === 'seam').length : 0);
 
@@ -282,11 +283,10 @@ export function App() {
     const last = lastEditRef.current;
     const coalesce = coalesceId != null && last?.id === coalesceId && now - last.at < 800;
     lastEditRef.current = coalesceId != null ? { id: coalesceId, at: now } : null;
-    const next = fn(prev);
+    const next = editFit(prev, fn, invalidate);
     cutsRef.current = next;
     syncHistory(coalesce ? historyRef.current : [...historyRef.current.slice(-49), prev], []);
     setCutSpecs(next);
-    invalidate();
   }, [syncHistory, invalidate]);
 
   // The viewport emits a single patch per finished gesture. Only numeric fields coalesce.
@@ -645,7 +645,7 @@ export function App() {
             id,
             label: surface ? spec.label : `${COPY[lang].cutLabel.brush} #${id}`,
             ...strokeGeometry(spec, points, normals),
-            joint: surface ? 'keyed' : splitParams.joint,
+            joint: spec.joint,
             radial_clear: splitParams.radial_clear,
             axial_clear: splitParams.axial_clear,
             chamfer: splitParams.chamfer,
@@ -712,7 +712,7 @@ export function App() {
     setSplitting(true);
     try {
       const res:MultiSplitResponseDto = byColor ? await splitByColor({
-        joint: splitParams.joint,
+        joint: splitParams.joint === 'square_auto' || splitParams.joint === 'square' ? 'tapered' : splitParams.joint,
         radial_clear: splitParams.radial_clear,
         axial_clear: splitParams.axial_clear,
         chamfer: splitParams.chamfer,
@@ -1215,7 +1215,7 @@ export function App() {
                 onChangeSmallPatchPolicy={policy => { invalidate(); setSmallPatchPolicy(policy); }}
                 onSplitByColor={() => void runPreview(true)}
                 lang={lang}
-                onUpdateParams={patch => { invalidate(); setSplitParams(prev => ({ ...prev, ...patch })); }}
+                onUpdateParams={patch => setSplitParams(editFit(splitParams, prev => ({ ...prev, ...patch }), invalidate))}
                 onCollapse={() => setCollapsed(true)}
                 showSplit={reviewing}
                 onToggleSplitView={setShowSplitView}

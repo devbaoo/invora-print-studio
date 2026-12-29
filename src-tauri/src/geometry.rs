@@ -12,6 +12,7 @@ const STALE: &str = "Mô hình hoặc thiết lập đã thay đổi. Vui lòng 
 #[derive(Default, Clone, Copy)]
 pub(super) struct JointSummary {
     pub count: usize,
+    pub square: bool,
     pub wall: Option<f32>,
     pub diameter: Option<f32>,
     pub engagement: Option<f32>,
@@ -38,6 +39,7 @@ impl JointSummary {
                     .min(r.interlock_depth_mm),
             );
             for j in &r.joints {
+                summary.square |= j.kind.is_square();
                 summary.diameter = Some(
                     summary
                         .diameter
@@ -189,7 +191,7 @@ impl GeometryState {
 
 impl SplitOutput {
     pub fn export_parts(&self, smooth: bool) -> Cow<'_, [PartMesh]> {
-        if self.surface || !smooth {
+        if self.surface || self.joints.square || !smooth {
             return Cow::Borrowed(&self.parts);
         }
         let mut parts = self.parts.clone();
@@ -252,7 +254,7 @@ pub(super) fn cut_items(mut cuts: Vec<CutSpecDto>) -> Result<(bool, Vec<MultiCut
                 || !(4..=128).contains(&points.len())
                 || !points.iter().all(|p| p.is_finite())
                 || Vec3::from(c.normal).try_normalize().is_none()
-                || !matches!(c.joint.as_str(), "keyed" | "tapered")
+                || !matches!(c.joint.as_str(), "square_auto" | "square" | "keyed" | "tapered")
                 || ![c.radial_clear, c.axial_clear, c.min_wall]
                     .iter()
                     .all(|x| x.is_finite() && *x > 0.)

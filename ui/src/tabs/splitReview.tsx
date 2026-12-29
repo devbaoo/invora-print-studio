@@ -25,6 +25,8 @@ export function SplitReview(p: SplitTabProps & { result: MultiSplitResponseDto }
     ?? visibleJoint(reports, ids, selectedPartId, focus) : undefined;
   const reportIndex = report ? reports.indexOf(report) : -1;
   const joints = reports.reduce((n, r) => n + r.joints.length, 0);
+  const square = (kind: string) => kind === 'square' || kind === 'square_auto';
+  const hasSquare = reports.some(r => r.joints.some(j => square(j.kind)));
   const warnings = [...new Set([...result.warnings, ...reports.flatMap(r => r.warnings)])];
   const blocked = p.splitting || !p.canExport || ui?.unsafe;
   return <>
@@ -102,15 +104,21 @@ export function SplitReview(p: SplitTabProps & { result: MultiSplitResponseDto }
           <div className="si-line">
             <strong>{t.peg}: {names.get(report.peg_part)}</strong><span>{t.socket}: {names.get(report.socket_part)}</span>
           </div>
-          {report.joints.map(j => <p key={j.id}>
+          {report.joints.filter(j => !square(j.kind)).map(j => <p key={j.id}>
             {j.kind === 'KeyedPeg' || j.kind === 'keyed' ? s.keyed : j.kind === 'TaperedPeg' || j.kind === 'tapered' ? s.tapered : j.kind}
             {` · R ${splitNumber(j.radius_mm, lang)} mm`}
             <br />
             {`${t.pegLength} ${splitNumber(report.interlock_depth_mm, lang)} mm · ${t.socketDepth} ${splitNumber(j.depth_mm, lang)} mm`}
           </p>)}
-          <button className="si-button" onClick={() => p.onFocusJoint(reportIndex)}><Scan />{t.pair}</button>
-          <p>{t.fitNote}</p>
         </>}
+        {(report ? [report] : reports).map((r, index) => r.joints.filter(j => square(j.kind)).map(j =>
+          <p key={`${index}:${j.id}`}>
+            {s.square} · {j.kind === 'square_auto' ? t.autoFit : t.manualFit} · {t.width} {splitNumber(2 * j.radius_mm, lang)} mm<br />
+            {t.radial} {splitNumber(j.clearance_per_side_mm ?? r.measured_radial_clear_mm, lang, 3)} mm · {t.axial} {splitNumber(r.measured_axial_clear_mm, lang)} mm<br />
+            {t.pegLength} {splitNumber(surface ? r.interlock_depth_mm : j.depth_mm, lang)} mm · {t.socketDepth} {splitNumber(surface ? j.depth_mm : j.depth_mm + r.measured_axial_clear_mm, lang)} mm
+          </p>))}
+        {report && <button className="si-button" onClick={() => p.onFocusJoint(reportIndex)}><Scan />{t.pair}</button>}
+        {(report || hasSquare) && <p>{t.fitNote}</p>}
         {surface && p.canExport && !!result.assembly_order?.length && <div>
           <strong>{t.order}</strong>
           <p>{result.assembly_order.map((id, i) => `${i + 1}. ${names.get(id)}`).join(' · ')}</p>
@@ -124,7 +132,7 @@ export function SplitReview(p: SplitTabProps & { result: MultiSplitResponseDto }
         <p className={result.all_watertight ? '' : 'si-warning'}>{result.all_watertight ? s.allWatertight : t.openMesh}</p>
         {warnings.map(w => <p key={w} className="si-warning">{w}</p>)}
         {ui && <button className="si-button" disabled={blocked} onClick={p.onOpenSolidcraft}><ExternalLink />{s.openSolidcraft}</button>}
-        {!surface && <ToggleSwitch label={s.exportSmooth} checked={p.exportSmooth} onChange={p.onChangeExportSmooth} />}
+        {!surface && !hasSquare && <ToggleSwitch label={s.exportSmooth} checked={p.exportSmooth} onChange={p.onChangeExportSmooth} />}
       </section>
       {!!p.exportedPaths?.length && <details open>
         <summary>{lang === 'vi' ? 'Tệp đã lưu' : 'Saved files'} ({p.exportedPaths.length})<ChevronDown /></summary>
@@ -177,12 +185,13 @@ function PlateSummary({ui,lang,busy}:{ui:PlateControls;lang:Lang;busy:boolean}) 
 function Measurements({ reports, lang }: { reports: SplitReportDto[]; lang: Lang }) {
   const s = COPY[lang].split;
   const joined = reports.filter(r => r.joints.length);
+  const square = joined.some(r => r.joints.some(j => j.kind === 'square_auto' || j.kind === 'square'));
   const metrics = [
     [s.mVolErr, Math.max(...reports.map(r => Math.abs(r.volume_error_pct))), 2, '%'],
     [s.mMinWall, Math.min(...joined.map(r => r.min_measured_wall_mm)), 2, 'mm'],
     [s.mCapGap, Math.max(...reports.map(r => r.cap_gap_mm)), 3, 'mm'],
     [s.mInterlock, Math.min(...joined.map(r => r.interlock_depth_mm)), 2, 'mm'],
-    [s.mRadial, Math.min(...joined.map(r => r.measured_radial_clear_mm)), 2, 'mm'],
+    [square ? splitCopy(lang).radial : s.mRadial, Math.min(...joined.map(r => r.measured_radial_clear_mm)), square ? 3 : 2, 'mm'],
     [s.mAxial, Math.min(...joined.map(r => r.measured_axial_clear_mm)), 2, 'mm'],
   ] as const;
   return <dl>

@@ -195,7 +195,7 @@ pub struct LoadModelResponse {
 pub struct SplitRequestDto {
     pub mode: String, // "auto" | "manual_z"
     pub z_mm: f32,
-    pub joint: String, // "tapered" | "keyed" | "dovetail"
+    pub joint: String, // "square_auto" | "square" | "tapered" | "keyed" | "dovetail"
     pub radial_clear: f32,
     pub axial_clear: f32,
     pub chamfer: f32,
@@ -211,6 +211,8 @@ pub struct JointSiteDto {
     pub depth_mm: f32,
     pub wall_mm: f32,
     pub kind: String,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub clearance_per_side_mm: Option<f32>,
 }
 
 #[derive(Debug, Clone, Serialize)]
@@ -286,6 +288,8 @@ pub struct MultiSplitResponseDto {
 
 fn joint_from_str(s: &str) -> JointKind {
     match s {
+        "square" => JointKind::SquarePeg,
+        "square_auto" => JointKind::SquarePegAuto,
         "keyed" => JointKind::KeyedPeg,
         "dovetail" => JointKind::Dovetail,
         _ => JointKind::TaperedPeg,
@@ -294,6 +298,8 @@ fn joint_from_str(s: &str) -> JointKind {
 
 fn joint_to_str(j: JointKind) -> &'static str {
     match j {
+        JointKind::SquarePeg => "square",
+        JointKind::SquarePegAuto => "square_auto",
         JointKind::KeyedPeg => "keyed",
         JointKind::Dovetail => "dovetail",
         JointKind::TaperedPeg => "tapered",
@@ -680,7 +686,11 @@ fn split_report_to_dto(r: &SplitReport) -> SplitReportDto {
                 radius_mm: j.radius_mm,
                 depth_mm: j.depth_mm,
                 wall_mm: j.wall_mm,
-                kind: format!("{:?}", j.kind),
+                // A report may span islands with different Auto widths; the report itself stores the minimum.
+                clearance_per_side_mm: j.kind.is_square().then(|| j.kind.clearance_per_side(
+                    j.radius_mm as f64, r.measured_radial_clear_mm as f64,
+                ) as f32),
+                kind: if j.kind.is_square() { joint_to_str(j.kind).into() } else { format!("{:?}", j.kind) },
             })
             .collect(),
         min_wall_ok: r.min_wall_ok,
@@ -1061,7 +1071,7 @@ async fn suggest_cuts_cmd(
         }
         suggest_cuts(&parts)
             .iter()
-            .map(|c| CutSpecDto { allow_unjointed: true, ..CutSpecDto::from(c) })
+            .map(|c| CutSpecDto { joint: "square_auto".into(), allow_unjointed: true, ..CutSpecDto::from(c) })
             .collect()
     })
     .await
@@ -1135,6 +1145,7 @@ fn drawn_cut(
         return complete();
     }
     let mut dto = CutSpecDto::from(&spec);
+    dto.joint = "square_auto".into();
     dto.closed_contour = is_closed;
     dto.stroke_kind = Some(if is_closed { "patch" } else { "ring" }.to_string());
     Ok(dto)

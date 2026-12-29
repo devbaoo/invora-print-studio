@@ -562,6 +562,7 @@ fn extract_patch(
 }
 
 pub fn split_by_color(model: &LoadedModelColors, params: &ColorSplitParams) -> Result<ColorSplitResult, String> {
+    if params.joint.is_square() { return Err("Square pegs require a plane or surface cut".into()); }
     let nonempty: Vec<&ColoredPart> = model.parts.iter().filter(|p| !p.part.mesh.t.is_empty()).collect();
     if nonempty.is_empty() {
         return Err("Model has no triangles".into());

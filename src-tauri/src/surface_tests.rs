@@ -121,12 +121,35 @@ fn cube() -> [PartMesh; 1] {
 }
 
 #[test]
+fn square_plane_preview_preserves_fit_when_export_requests_smoothing() {
+    for (mode, gap) in [("square_auto", 0.1425), ("square", 0.2)] {
+        let plane = CutSpecDto {
+            joint: mode.into(), origin: [30.; 3], stroke_kind: None, stroke: None,
+            closed_contour: false, ..seam()
+        };
+        let (surface, items) = cut_items(vec![plane]).unwrap();
+        let result = split_multi_ex(&cube(), &items, false, BED).unwrap();
+        let (preview, output) = prepare_multi(result, surface, false, 12).unwrap();
+        assert!(!surface && preview.all_watertight && output.joints.square);
+        assert_eq!(preview.reports[0].joints.len(), 2);
+        for j in &preview.reports[0].joints {
+            assert_eq!(j.kind, mode);
+            assert!((2. * j.radius_mm - 10.5).abs() < 0.001);
+            assert!((j.clearance_per_side_mm.unwrap() - gap).abs() < 0.001);
+        }
+        assert!(matches!(output.export_parts(true), std::borrow::Cow::Borrowed(_)));
+        assert!(!layout::analyze_plate(&output, &PresetRequest::default(), true, 0).unwrap().smooth);
+    }
+}
+
+#[test]
 fn smart_ring_returns_closed_surface_knots_and_never_silently_downgrades() {
     let body = cube();
     let stroke = [2., 14., 26., 38., 50., 58.].map(|x| Vec3::new(x, 0., 30.));
     for intent in ["complete", "auto"] {
         // No separate gestures reported: the whole draft is one stroke, as before.
         let dto = drawn_cut(&body, &stroke, &[-Vec3::Y; 6], Vec3::Y, None, intent, &[]).unwrap();
+        assert_eq!(dto.joint, "square_auto");
         assert!(dto.closed_contour && dto.stroke_kind.as_deref() == Some("seam"));
         assert!(dto.stroke.as_ref().unwrap().iter().any(|p| p[1] > 30.));
         let (surface, cuts) = cut_items(vec![dto]).unwrap();
@@ -151,6 +174,7 @@ fn smart_ring_returns_closed_surface_knots_and_never_silently_downgrades() {
         &[],
     )
     .unwrap();
+    assert_eq!(legacy.joint, "square_auto");
     assert_eq!(legacy.stroke_kind.as_deref(), Some("ring"));
     let input = [PartMesh {
         name: "small".into(),
@@ -410,10 +434,17 @@ fn surface_desktop_roundtrip() {
         .iter()
         .map(CutSpecDto::from)
         .collect::<Vec<_>>();
+    assert!(cuts.iter().all(|c| c.joint == "square_auto"));
     assert_eq!(cuts.len(), 5);
     let cuts = serde_json::from_slice(&serde_json::to_vec(&cuts).unwrap()).unwrap();
     let (surface, items) = cut_items(cuts).unwrap();
     let result = split_multi_ex(&source, &items, false, BED).unwrap();
+    for r in &result.reports {
+        let j = &r.joints[0];
+        assert_eq!(j.kind, JointKind::SquarePegAuto);
+        assert!((r.measured_radial_clear_mm - (0.09 + 0.01 * j.radius_mm).clamp(0.12, 0.15)).abs() < 0.001);
+        assert!((r.measured_axial_clear_mm - 0.25).abs() < 0.001);
+    }
     let original = result
         .parts
         .iter()
@@ -436,8 +467,30 @@ fn surface_desktop_roundtrip() {
     assert!(matches!(parts, std::borrow::Cow::Borrowed(_)));
     let paths = plates::save(&export, Some(&input), &path, 0, false, true, &[]).unwrap();
     assert_eq!(paths.len(), preview.plates.len());
+    let req = PresetRequest::default();
+    let mut st = AppState {
+        current_file: Some(input.clone()),
+        analysis: Some(analyze_3mf(&input, req.material.process_class(), 0.4, None).unwrap()),
+        parts: source,
+        ..Default::default()
+    };
+    st.geometry.start_load(1).unwrap();
+    st.geometry.finish_load(1).unwrap();
+    st.geometry.start_split(1, 42).unwrap();
+    st.geometry.publish(1, 42, export).unwrap();
     let mut count = 0;
+    let mut names = std::collections::HashSet::new();
     for (index, path) in paths.iter().enumerate() {
+        let target = AnalysisTarget { result_id: 42, analysis_id: index as u64 + 1, plate_index: index };
+        let output = st.geometry.begin_analysis(target).unwrap();
+        let data = layout::analyze_plate(&output, &req, true, index).unwrap();
+        let plate = finish_analysis(&mut st, target, &req, &PowerSettings::default(), data).unwrap();
+        assert!(plate.arranged && !plate.smooth && plate.min_wall_mm.unwrap() >= 1.6);
+        let checked = st.checked_preset(&req, Some(target)).unwrap();
+        assert_eq!(checked.preset, plate.bundle.preset);
+        assert_eq!(checked.effective.layer_height_mm, "0.08");
+        assert!(names.insert(checked.effective.preset_name.clone()));
+        export_preset_json(&checked.preset, &path.with_extension("json"), false).unwrap();
         let restored = invora_print_studio::load_parts(path).unwrap();
         assert_eq!(restored.len(), preview.plates[index].placements.len());
         count += restored.len();

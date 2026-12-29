@@ -61,7 +61,7 @@ fn seam(label: &str, points: Vec<Vec3>, normal: Vec3) -> SurfaceSeam {
             origin,
             normal,
             radius_mm: None,
-            joint: JointKind::KeyedPeg,
+            joint: JointKind::SquarePegAuto,
             radial_clear: p.radial_clear,
             axial_clear: p.axial_clear,
             chamfer: p.chamfer,

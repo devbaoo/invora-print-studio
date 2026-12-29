@@ -218,7 +218,7 @@ export async function splitModel(params: SplitRequestDto): Promise<SplitResponse
 export async function suggestCuts(surface = false): Promise<CutSpecDto[]> {
   if (!isTauriRuntime()) {
     if (surface) requireDesktop();
-    const base = { joint: "tapered" as const, radial_clear: 0.2, axial_clear: 0.25, chamfer: 0.6, min_wall: 1.6, enabled: true };
+    const base = { joint: "square_auto" as const, radial_clear: 0.2, axial_clear: 0.25, chamfer: 0.6, min_wall: 1.6, enabled: true };
     return [
       { ...base, id: 1, label: "Cổ", origin: [0, 0, 108], normal: [0, 0, 1], radius_mm: null },
       { ...base, id: 2, label: "Vai trái", origin: [-38, 0, 90], normal: [1, 0, 0], radius_mm: 20 },
@@ -350,7 +350,7 @@ export async function strokeToCut(
       origin: [c[0], c[1], c[2]],
       normal: [0, 0, 1],
       radius_mm: 20,
-      joint: "tapered",
+      joint: "square_auto",
       radial_clear: 0.2,
       axial_clear: 0.25,
       chamfer: 0.6,
@@ -429,7 +429,7 @@ export async function splitMulti(
           volume_error_pct: 0.001,
           min_measured_wall_mm: 5,
           cap_gap_mm: 0.001,
-          measured_radial_clear_mm: c.radial_clear,
+          measured_radial_clear_mm: c.joint === "square_auto" ? 0.15 : c.radial_clear,
           measured_axial_clear_mm: c.axial_clear,
           interlock_depth_mm: 9,
         })),
@@ -771,7 +771,7 @@ function buildMockSplitResponse(params: SplitRequestDto): SplitResponseDto {
       volume_error_pct: 0.001,
       min_measured_wall_mm: 5.28,
       cap_gap_mm: 0.001,
-      measured_radial_clear_mm: params.radial_clear,
+      measured_radial_clear_mm: params.joint === "square_auto" ? 0.15 : params.radial_clear,
       measured_axial_clear_mm: params.axial_clear,
       interlock_depth_mm: 9.0,
     },

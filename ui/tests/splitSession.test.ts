@@ -1,7 +1,7 @@
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
 import type { CutSpecDto, MultiSplitResponseDto } from '../src/lib/types.ts';
-import { strokeIntent, strokeGeometry, minDraftPoints, createSplitSession, canExport, cutMode, inspectPair, toggleHidden, withSourceStroke, sourceStroke, leavesDraft, openInitialDocument, readLayout, matchesBasis } from '../src/lib/splitSession.ts';
+import { editFit, strokeIntent, strokeGeometry, minDraftPoints, createSplitSession, canExport, cutMode, inspectPair, toggleHidden, withSourceStroke, sourceStroke, leavesDraft, openInitialDocument, readLayout, matchesBasis } from '../src/lib/splitSession.ts';
 
 const seam: CutSpecDto = {
   id: 2, label: 'Neck', enabled: true, origin: [0, 0, 0], normal: [0, 0, 1], radius_mm: null,
@@ -153,4 +153,16 @@ test('joint close-up uses the two actual owners including peg zero and reordered
   assert.deepEqual(toggleHidden([3], 0), [3,0]);
   assert.deepEqual(toggleHidden([], 2, 1), [], 'showing a part hidden by solo leaves solo mode and shows that part');
   assert.deepEqual(toggleHidden([], 1, 1), [1]);
+});
+
+test('editing the joint or clearance invalidates pending preview and layout tickets', async () => {
+  for (const patch of [{joint: 'square_auto'}, {joint: 'square'}, {radial_clear: 0.2}] as const) {
+    const session = createSplitSession();
+    const pending = readLayout(session, result, async () => ({result_id: 7}));
+    const preview = session.current();
+    const changed = editFit<CutSpecDto>({...seam, radial_clear: 0.15}, cut => ({...cut, ...patch}), session.invalidate);
+    assert.equal(preview(), false);
+    assert.equal(await pending, null);
+    assert.deepEqual(changed, {...seam, radial_clear: 0.15, ...patch});
+  }
 });

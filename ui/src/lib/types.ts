@@ -339,14 +339,14 @@ export interface SplitAnalysisDto {
   joint_count: number;
   min_wall_mm: number | null;
   min_engagement_mm: number | null;
-  /** Nominal peg base diameter, not the narrowest section of a keyed profile. */
+  /** Nominal peg width: across flats for square pegs, diameter for round or keyed profiles. */
   min_peg_diameter_mm: number | null;
 }
 
 export interface SplitRequestDto {
   mode: "auto" | "manual_z";
   z_mm: number;
-  joint: "tapered" | "keyed" | "dovetail";
+  joint: "square_auto" | "square" | "tapered" | "keyed" | "dovetail";
   radial_clear: number;
   axial_clear: number;
   chamfer: number;
@@ -361,6 +361,7 @@ export interface JointSiteDto {
   depth_mm: number;
   wall_mm: number;
   kind: string;
+  clearance_per_side_mm?: number;
 }
 
 export interface SplitReportDto {
@@ -399,7 +400,7 @@ export interface CutSpecDto {
   origin: [number, number, number];
   normal: [number, number, number];
   radius_mm: number | null;
-  joint: "tapered" | "keyed" | "dovetail";
+  joint: SplitRequestDto["joint"];
   radial_clear: number;
   axial_clear: number;
   chamfer: number;

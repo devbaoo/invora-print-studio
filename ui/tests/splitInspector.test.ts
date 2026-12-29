@@ -347,3 +347,18 @@ test('one click in bed preview writes only the selected process; 3MF never invok
   click('Export 2 3MF files');
   assert.deepEqual(actions,['preset','files']);
 });
+
+test('square fit shows Auto range, editable manual clearance, and actual flat width and per-side gap', () => {
+  const auto = render({cuts:[{...seam, joint:'square_auto'}]});
+  assert.match(text(auto), /Chốt vuông.*0,12.*0,15 mm/);
+  assert.doesNotMatch(auto, /value="0,20"/);
+  const manual = render({lang:'en', cuts:[{...seam, joint:'square'}]});
+  assert.match(text(manual), /Square peg.*Clearance per side/);
+  assert.match(manual, /value="0.20"/);
+  const square = {...result.reports[0], measured_radial_clear_mm:0.135, joints:[{id:0,kind:'square_auto',depth_mm:4,radius_mm:4.5}]};
+  for (const resultIsSurface of [true, false]) {
+    const review = text(render({lang:'en', showSplit:true, resultIsSurface, result:{...result,reports:[square]}}));
+    assert.match(review, /Square peg.*9.00 mm.*0.135 mm/);
+    assert.doesNotMatch(review, /square_auto/);
+  }
+});

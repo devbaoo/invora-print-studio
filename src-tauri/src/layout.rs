@@ -64,7 +64,7 @@ pub(super) fn analyze_plate(
     Ok(AnalyzedOutput {
         analysis,
         mesh_summary: summarize_parts(parts),
-        smooth: smooth && !output.surface,
+        smooth: smooth && !output.surface && !output.joints.square,
     })
 }
 
@@ -143,8 +143,8 @@ impl AppState {
             {
                 let notice = PresetNotice {
                     code: "joint_strength".into(), kind: "action".into(),
-                    en: format!("{} joints: minimum wall {wall:.2} mm, engagement {depth:.2} mm, nominal peg base diameter {diameter:.2} mm (minima). Inspect layer direction and perimeters around the pegs in the slicer. Fit and strength need a test print.", joints.count),
-                    vi: format!("{} khớp: thành mỏng nhất {wall:.2} mm, độ ăn khớp nhỏ nhất {depth:.2} mm, đường kính danh nghĩa nhỏ nhất tại gốc chốt {diameter:.2} mm. Kiểm tra hướng lớp và số vách quanh chốt khi cắt lớp. Cần in thử để kiểm tra độ khít và độ bền.", joints.count),
+                    en: format!("{} joints: minimum wall {wall:.2} mm, engagement {depth:.2} mm, nominal peg base width {diameter:.2} mm (minima). Inspect layer direction and perimeters around the pegs in the slicer. Fit and strength need a test print.", joints.count),
+                    vi: format!("{} khớp: thành mỏng nhất {wall:.2} mm, độ ăn khớp nhỏ nhất {depth:.2} mm, chiều rộng danh nghĩa nhỏ nhất tại gốc chốt {diameter:.2} mm. Kiểm tra hướng lớp và số vách quanh chốt khi cắt lớp. Cần in thử để kiểm tra độ khít và độ bền.", joints.count),
                 };
                 bundle.warnings.push(notice.en.clone());
                 bundle.notices.push(notice);

@@ -1,4 +1,4 @@
-//! Close an exact non-planar seam with complementary keyed or tapered seats.
+//! Close an exact non-planar seam with complementary socket and peg seats.
 //!
 //! One frame: `normal` points from the socket half A to the peg half B and the
 //! rim is counter-clockwise seen from +normal. A transition leaves the rim,
@@ -7,6 +7,7 @@
 //! requested radial and axial clearance. Clearance, cap gap and wall checks use
 //! the finished triangles rather than the configuration.
 use crate::mesh::Mesh;
+use crate::splitter::{fit_square, square_outline, LAND, RELIEF};
 use crate::splitter::{compact, edges, pole, fix_t_junctions, CutSpec, JointKind, JointSite, SplitReport, SplitResult};
 use glam::{DVec2, DVec3};
 use std::collections::{BTreeSet, HashMap, HashSet};
@@ -39,14 +40,12 @@ pub(crate) fn close_seam(original: &Mesh, a: Mesh, b: Mesh, rim: &[u32], spec: &
     if !(chamfer >= 0. && chamfer.is_finite() && wall > 0. && wall.is_finite()) {
         return Err("Chamfer must not be negative and the minimum wall must be positive".into());
     }
-    let tapered = match spec.joint {
-        JointKind::KeyedPeg => false,
-        JointKind::TaperedPeg => true,
-        JointKind::Dovetail => return Err("Dovetail is not a seam joint; choose a keyed or tapered peg".into()),
-    };
+    if spec.joint == JointKind::Dovetail {
+        return Err("Dovetail is not a seam joint; choose a square, keyed or tapered peg".into());
+    }
     let n = spec.normal.as_dvec3().try_normalize().ok_or("Invalid pull direction")?;
     check_rim(&a, &b, rim)?;
-    let plan = Plan::new(&a, rim, n, [radial, axial, chamfer, wall], tapered)?;
+    let plan = Plan::new(&a, rim, n, [radial, axial, chamfer, wall], spec.joint)?;
     let mut wall_error = None;
     for f in DEPTHS {
         let depth = plan.k * f;
@@ -106,7 +105,8 @@ struct Plan {
 }
 
 impl Plan {
-    fn new(a: &Mesh, rim: &[u32], n: DVec3, [radial, axial, chamfer, wall]: [f64; 4], tapered: bool) -> Result<Self, String> {
+    fn new(a: &Mesh, rim: &[u32], n: DVec3, [radial, axial, chamfer, wall]: [f64; 4], kind: JointKind) -> Result<Self, String> {
+        let tapered = kind == JointKind::TaperedPeg;
         let bad = || "Seam rim cannot be projected along the pull direction; adjust the seam or axis".to_string();
         let pts: Vec<DVec3> = rim.iter().map(|&i| a.v[i as usize].as_dvec3()).collect();
         let o = pts.iter().sum::<DVec3>() / pts.len() as f64;
@@ -123,12 +123,17 @@ impl Plan {
         let tau = if tapered { TAPER_DEG.to_radians().tan() } else { 0. };
         let gap = radial * (1. + tau * tau).sqrt();
         // Leave a flat landing around the socket and room for a sloped transition.
-        let k = (rho * 0.4).clamp(2.0, 6.0).min(rho - wall - gap - 0.6);
-        if k < 1.5 || k * (1. - FLAT) <= gap {
-            return Err(format!("Seam rim is too small for a peg with {wall:.2} mm walls"));
-        }
-        let seat_radius = k + wall + gap + 0.1;
-        let inradius = if tapered { k * (PI / KEY_SEGMENTS as f64).cos() } else { FLAT * k };
+        let small = || format!("Seam rim is too small for a peg with {wall:.2} mm walls");
+        let target = (rho * 0.4).clamp(2.0, 6.0);
+        let (k, gap, reach) = if kind.is_square() {
+            fit_square(kind, radial, rho - wall - 0.6, target).ok_or_else(small)?
+        } else {
+            let k = target.min(rho - wall - gap - 0.6);
+            if k < 1.5 || k * (1. - FLAT) <= gap { return Err(small()); }
+            (k, gap, k + gap)
+        };
+        let seat_radius = reach + wall + 0.1;
+        let inradius = if kind.is_square() { k } else if tapered { k * (PI / KEY_SEGMENTS as f64).cos() } else { FLAT * k };
         if DEPTHS[0] * k * tau + chamfer > 0.8 * inradius {
             return Err("Chamfer is too large for the key".into());
         }
@@ -141,13 +146,19 @@ impl Plan {
 
     fn attempt(&self, original: &Mesh, a0: &Mesh, b0: &Mesh, rim: &[u32], depth: f64, kind: JointKind) -> Result<SplitResult, Fail> {
         let (dw, tau) = (depth - self.axial - self.chamfer, self.tau);
-        let outline = key_outline(self.k, self.tapered);
+        let square = kind.is_square();
+        let outline = if square { square_outline(self.k) } else { key_outline(self.k, self.tapered) };
         let ring = |off: f64, t: f64| -> Vec<DVec3> { offset(&outline, off).iter().map(|&p| self.at(p, self.z_seat - t)).collect() };
-        let q_top = ring(self.gap, 0.);
+        let lip = square.then(|| ring(self.gap + LAND, 0.));
+        let q_top = ring(self.gap, if square { RELIEF } else { 0. });
         let q_floor = ring(self.gap - depth * tau, depth);
         let p_top = ring(0., 0.);
         let p_wall = ring(-dw * tau, dw);
         let p_tip = (self.chamfer > 0.).then(|| {
+            if square {
+                return square_outline(self.k - self.chamfer).into_iter()
+                    .map(|p| self.at(p, self.z_seat - dw - self.chamfer)).collect();
+            }
             if self.tapered {
                 return ring(-dw * tau - self.chamfer, dw + self.chamfer);
             }
@@ -159,7 +170,7 @@ impl Plan {
         let seat_xy = key_outline(self.seat_radius, true);
         let seat: Vec<DVec3> = seat_xy.iter().map(|&p| self.at(p, self.z_seat)).collect();
         let (top_c, floor_c, tip_c) = (self.at(DVec2::ZERO, self.z_seat), self.at(DVec2::ZERO, self.z_seat - depth), self.at(DVec2::ZERO, self.z_seat - depth + self.axial));
-        let (hole_a, hole_b) = (offset(&outline, self.gap), outline.clone());
+        let (hole_a, hole_b) = (offset(&outline, self.gap + if square { LAND } else { 0. }), outline.clone());
 
         // The socket must lie inside the body, clear of the skin by the minimum wall.
         let m = q_top.len();
@@ -174,14 +185,17 @@ impl Plan {
         let cap_a = a.t.len();
         annulus(&mut a, rim, &self.rim, &sa, &seat_xy, false)?;
         let transition_end = a.t.len();
-        annulus(&mut a, &sa, &seat_xy, &qa, &hole_a, false)?;
+        let mouth = lip.as_ref().map(|pts| add(&mut a, pts));
+        annulus(&mut a, &sa, &seat_xy, mouth.as_ref().unwrap_or(&qa), &hole_a, false)?;
+        let landing_end = a.t.len();
+        if let Some(ids) = &mouth { band(&mut a.t, ids, &qa, false); }
         let wall_a = a.t.len();
         band(&mut a.t, &qa, &fa, false);
         let floor_start = a.t.len();
         fan(&mut a.t, ca[0], &fa, false);
-        let ranges_a = (cap_a..wall_a, wall_a..floor_start, floor_start..a.t.len());
+        let ranges_a = (cap_a..landing_end, wall_a..floor_start, floor_start..a.t.len());
 
-        let wall_mm = wall_distance(&tris(&a, wall_a..a.t.len()).collect::<Vec<_>>(), tris(&a, 0..cap_a));
+        let wall_mm = wall_distance(&tris(&a, landing_end..a.t.len()).collect::<Vec<_>>(), tris(&a, 0..cap_a));
         if !wall_mm.is_finite() || wall_mm < self.wall {
             return Err(too_thin());
         }
@@ -251,7 +265,9 @@ impl Plan {
         // The void is the cavity minus the peg, built independently of A and B.
         let mut peg_rings = vec![&p_top, &p_wall];
         peg_rings.extend(p_tip.as_ref());
-        let void = column(&[&q_top, &q_floor], top_c, floor_c) - column(&peg_rings, top_c, tip_c);
+        let mut socket_rings: Vec<_> = lip.iter().collect();
+        socket_rings.extend([&q_top, &q_floor]);
+        let void = column(&socket_rings, top_c, floor_c) - column(&peg_rings, top_c, tip_c);
         let (vol_o, vol_a, vol_b) = (original.volume_mm3(), a.volume_mm3(), b.volume_mm3());
         let error = (vol_o - vol_a - vol_b - void).abs() / vol_o.abs() * 100.;
         if vol_a <= 0. || vol_b <= 0. || error > VOLUME_TOL_PCT {
@@ -303,7 +319,7 @@ fn d_outline(radius: f64, flat_x: f64) -> Vec<DVec2> {
 }
 
 /// Mitred parallel offset of a CCW polygon (positive = outward); every edge moves exactly `d`.
-fn offset(ring: &[DVec2], d: f64) -> Vec<DVec2> {
+pub(crate) fn offset(ring: &[DVec2], d: f64) -> Vec<DVec2> {
     let m = ring.len();
     let normal = |i: usize| {
         let e = ring[(i + 1) % m] - ring[i];
@@ -413,7 +429,7 @@ fn tris(m: &Mesh, r: Range<usize>) -> impl Iterator<Item = Tri> + '_ {
 }
 
 /// Odd number of surface crossings along `dir`; the slanted ray avoids exact edge hits.
-fn inside(m: &Mesh, p: DVec3, dir: DVec3) -> bool {
+pub(crate) fn inside(m: &Mesh, p: DVec3, dir: DVec3) -> bool {
     m.t.iter()
         .filter(|t| {
             let [a, b, c] = t.map(|i| m.v[i as usize].as_dvec3());
@@ -550,11 +566,11 @@ pub(crate) struct JointGuard {
 
 impl JointGuard {
     pub(crate) fn capture(r: &SplitResult, a_start: usize, b_start: usize, required: f32) -> Self {
-        // The annuli have equal face counts. Only the socket always ends in
-        // exactly two wall triangles plus a floor triangle per segment: the
-        // peg can also have a chamfer, which belongs to its protected shaft.
-        let n = KEY_SEGMENTS + usize::from(r.report.joints[0].kind == JointKind::KeyedPeg);
-        let cap_len = r.part_a.t.len() - a_start - 3 * n;
+        // Both caps stop at the flat landing. Include the relief band in the
+        // protected socket, and every lead-in triangle in the protected peg.
+        let kind = r.report.joints[0].kind;
+        let socket_faces = if kind.is_square() { 5 * 8 } else { 3 * (KEY_SEGMENTS + usize::from(kind == JointKind::KeyedPeg)) };
+        let cap_len = r.part_a.t.len() - a_start - socket_faces;
         Self {
             socket: JointSide::capture(&r.part_a, a_start, cap_len),
             peg: JointSide::capture(&r.part_b, b_start, cap_len),
@@ -613,7 +629,7 @@ pub(crate) fn triangle_distance2(a: Tri, b: Tri) -> f64 {
     best
 }
 
-fn wall_distance(bore:&[Tri], skin: impl Iterator<Item=Tri>) -> f64 {
+pub(crate) fn wall_distance(bore:&[Tri], skin: impl Iterator<Item=Tri>) -> f64 {
     let bounds = |[a,b,c]:Tri| (a.min(b).min(c),a.max(b).max(c));
     let (lo, hi) = bore.iter().flatten().fold((DVec3::MAX,DVec3::MIN), |(l,h),&p| (l.min(p),h.max(p)));
     let boxes = Soup::new(bore.iter().copied());
@@ -732,6 +748,36 @@ mod tests {
             radius_mm: None, joint: JointKind::KeyedPeg, radial_clear: 0.2, axial_clear: 0.25,
             chamfer: 0.6, min_wall: 1.6 };
         (orig,a,b,spec)
+    }
+
+    #[test]
+    fn square_seat_relieves_only_the_inner_socket_and_keeps_all_eight_flats() {
+        for joint in [JointKind::SquarePeg, JointKind::SquarePegAuto] {
+            let (orig, a, b, mut spec) = fixture(-16.);
+            spec.joint = joint;
+            let pair = close_seam(&orig, a, b, &[0, 1, 2, 3], &spec).unwrap();
+            let r = pair.report;
+            assert!(pair.part_a.is_watertight() && pair.part_b.is_watertight());
+            for v in &orig.v[..4] {
+                assert!(pair.part_a.v.contains(v) && pair.part_b.v.contains(v));
+            }
+            let at_depth = |m: &Mesh, z: f32| m.v.iter().filter(|p| (p.z - z).abs() < 1e-4)
+                .map(|p| p.truncate()).collect::<Vec<_>>();
+            let socket = at_depth(&pair.part_a, -0.08);
+            let peg = at_depth(&pair.part_b, -r.interlock_depth_mm + spec.chamfer);
+            assert_eq!((socket.len(), peg.len()), (8, 8));
+            let half_width = peg.iter().map(|p| p.x).reduce(f32::max).unwrap();
+            let expected = if joint == JointKind::SquarePeg { 0.20 } else { (0.09 + 0.01 * half_width).clamp(0.12, 0.15) };
+            for i in 0..8 {
+                // Compaction orders vertices by triangle use, not by angle.
+                let normal = glam::Vec2::from_angle(i as f32 * std::f32::consts::FRAC_PI_4);
+                let reach = |ring: &[glam::Vec2]| ring.iter().map(|q| q.dot(normal)).reduce(f32::max).unwrap();
+                assert!((reach(&socket) - reach(&peg) - expected).abs() < 1e-4);
+            }
+            assert!((r.measured_radial_clear_mm - expected).abs() < 1e-4);
+            assert!((r.measured_axial_clear_mm - 0.25).abs() < 1e-4);
+            assert!(r.min_measured_wall_mm >= 1.6 && r.cap_gap_mm < 1e-4 && r.volume_error_pct < 0.001);
+        }
     }
 
     #[test]
