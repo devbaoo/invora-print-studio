@@ -30,6 +30,34 @@ fn seam_dto_carries_edited_knots_without_reclassifying_as_patch() {
     assert!(dto.closed_contour && !dto.allow_unjointed);
 }
 
+fn waist_pick() -> CutSpecDto {
+    CutSpecDto {
+        id: 6, label: "Waist".into(), origin: [140.,127.8,125.], radius_mm: Some(28.),
+        joint: "square_auto".into(), stroke: None, stroke_kind: None, closed_contour: false,
+        ..seam()
+    }
+}
+
+#[test]
+fn local_pick_with_seams_stays_a_jointed_plane_only() {
+    let (surface, items) = cut_items(vec![seam(), waist_pick()]).unwrap();
+    assert!(surface);
+    assert!(matches!(&items[..], [MultiCutItem::Seam(_), MultiCutItem::Plane { spec, allow_unjointed: false }]
+        if spec.id == 6 && spec.origin == Vec3::new(140.,127.8,125.) && spec.radius_mm == Some(28.)));
+    for bad in [
+        CutSpecDto { radius_mm: None, ..waist_pick() },
+        CutSpecDto { radius_mm: Some(-1.), ..waist_pick() },
+        CutSpecDto { radius_mm: Some(f32::INFINITY), ..waist_pick() },
+        CutSpecDto { origin: [f32::NAN;3], ..waist_pick() },
+        CutSpecDto { normal: [0.;3], ..waist_pick() },
+        CutSpecDto { stroke_kind: Some("ring".into()), ..waist_pick() },
+        CutSpecDto { stroke: seam().stroke, ..waist_pick() },
+        CutSpecDto { allow_unjointed:true, ..waist_pick() },
+        CutSpecDto { joint:"dovetail".into(), ..waist_pick() },
+    ] { assert!(cut_items(vec![seam(),bad]).is_err()); }
+    assert!(!cut_items(vec![waist_pick()]).unwrap().0);
+}
+
 #[test]
 fn invalid_seams_and_mixed_modes_are_not_silently_downgraded() {
     let patch = CutSpecDto {
@@ -447,8 +475,22 @@ fn export_must_not_overwrite_the_original_file() {
 #[test]
 #[ignore = "Set INVORA_VEGETA_3MF and INVORA_BRIDGE_OUT to a model and a scratch directory"]
 fn surface_desktop_roundtrip() {
+    desktop_roundtrip(false);
+}
+
+#[test]
+#[ignore = "Set INVORA_VEGETA_3MF and INVORA_BRIDGE_OUT"]
+fn picked_waist_and_neck_desktop_roundtrip() {
+    desktop_roundtrip(true);
+}
+
+fn desktop_roundtrip(picked_waist: bool) {
     let input = PathBuf::from(std::env::var_os("INVORA_VEGETA_3MF").unwrap());
-    let dir = PathBuf::from(std::env::var_os("INVORA_BRIDGE_OUT").unwrap());
+    let mut dir = PathBuf::from(std::env::var_os("INVORA_BRIDGE_OUT").unwrap());
+    if picked_waist {
+        dir.push("waist-pick");
+        std::fs::create_dir_all(&dir).unwrap();
+    }
     let model = load_colored_parts(&input).unwrap();
     let source: Vec<_> = model.parts.into_iter().map(|p| p.part).collect();
     let cuts = suggest_surface_seams(&source)
@@ -457,6 +499,12 @@ fn surface_desktop_roundtrip() {
         .collect::<Vec<_>>();
     assert!(cuts.iter().all(|c| c.joint == "square_auto"));
     assert_eq!(cuts.len(), 5);
+    let mut cuts = cuts;
+    if picked_waist {
+        cuts.retain(|c| matches!(c.label.as_str(), "Neck" | "Right shoulder" | "Left shoulder"));
+        cuts.push(waist_pick());
+    }
+    let count_expected = if picked_waist { 5 } else { 6 };
     let cuts = serde_json::from_slice(&serde_json::to_vec(&cuts).unwrap()).unwrap();
     let (surface, items) = cut_items(cuts).unwrap();
     let result = split_multi_ex(&source, &items, false, BED).unwrap();
@@ -474,9 +522,14 @@ fn surface_desktop_roundtrip() {
     write_3mf(&dir.join("unarranged.3mf"), &original).unwrap();
     let (preview, export) = prepare_multi(result, surface, true, 42).unwrap();
     assert!(export.surface && preview.all_watertight);
-    assert_eq!(preview.part_count, 6);
-    assert_eq!(preview.reports.len(), 5);
-    assert_eq!(preview.assembly_order.len(), 5);
+    assert_eq!(preview.part_count, count_expected);
+    assert_eq!(preview.reports.len(), count_expected - 1);
+    assert_eq!(preview.assembly_order.len(), count_expected - 1);
+    let head = preview.preview_parts.iter().find(|p| p.name == "Head").unwrap();
+    let pose = preview.plates.iter().flat_map(|p| &p.placements).find(|p| p.part_index == head.part_index).unwrap();
+    assert!((glam::Quat::from_array(pose.quat) * Vec3::Z).z > 0.86, "head not upright: {:?}",pose);
+    assert_eq!(pose.reason, "neck");
+    assert!(pose.caution);
     for (idx, p) in preview.preview_parts.iter().enumerate() {
         assert_eq!(p.positions.len(), p.triangle_count * 9);
         assert_eq!(p.part_index, idx);
@@ -511,6 +564,10 @@ fn surface_desktop_roundtrip() {
         assert_eq!(checked.preset, plate.bundle.preset);
         assert_eq!(checked.effective.layer_height_mm, "0.08");
         assert!(names.insert(checked.effective.preset_name.clone()));
+        if preview.plates[index].placements.iter().any(|p| p.reason == "neck") {
+            assert_eq!(checked.preset["enable_support"], "1");
+            assert!(checked.notices.iter().any(|n| n.code == "neck_support"));
+        }
         export_preset_json(&checked.preset, &path.with_extension("json"), false).unwrap();
         let restored = invora_print_studio::load_parts(path).unwrap();
         assert_eq!(restored.len(), preview.plates[index].placements.len());
@@ -523,7 +580,7 @@ fn surface_desktop_roundtrip() {
             );
         }
     }
-    assert_eq!(count, 6);
+    assert_eq!(count, count_expected);
     let packet = preview_packet(preview, |r| &mut r.preview_parts).unwrap();
     std::fs::write(dir.join("packet.bin"), packet).unwrap();
 }
@@ -696,7 +753,7 @@ fn waist_preset_matches_reopened_plate_and_uses_no_source_slicer_data() {
         }
         let mut loaded = analyze_3mf(path, req.material.process_class(), 0.4, None).unwrap();
         // Re-apply plate-only recommendations using only the reopened geometry.
-        layout::quality_recommendations(&mut loaded, &restored, 0.4);
+        layout::quality_recommendations(&mut loaded, &restored, 0.4, poses.iter().any(|p| p.reason == "neck"));
         loaded.file.clone_from(&direct.analysis.file);
         // Reopening the bare 3MF loses the source model's figure classification.
         let reopened_req = PresetRequest {
@@ -1037,6 +1094,33 @@ fn split_comb_source_does_not_disable_support_on_a_figure_shaped_plate() {
     assert_eq!(b.effective.archetype, Archetype::FigurineTrophy);
     assert_eq!(b.effective.layer_height_mm, "0.12");
     assert_eq!(b.preset["support_interface_top_layers"], "3");
+}
+
+#[test]
+fn neck_down_needs_support_only_on_the_plate_holding_the_head() {
+    use invora_print_studio::SupportModeOverride;
+    let (_, mut out) = split_cube_plates();
+    out.plates[0].neck_support = true;
+    let mut st = AppState::default();
+    st.geometry.start_load(1).unwrap();
+    st.geometry.finish_load(1).unwrap();
+    st.geometry.start_split(1, 42).unwrap();
+    st.geometry.publish(1, 42, out).unwrap();
+    for plate_index in 0..2 {
+        let req = PresetRequest::default();
+        let target = AnalysisTarget { result_id: 42, analysis_id: plate_index as u64 + 1, plate_index };
+        let output = st.geometry.begin_analysis(target).unwrap();
+        let data = layout::analyze_plate(&output, &req, false, plate_index).unwrap();
+        st.geometry.finish_analysis(target, &req, &data.analysis).unwrap();
+        let profile = st.checked_preset(&req, Some(target)).unwrap();
+        assert_eq!(profile.notices.iter().any(|n| n.code == "neck_support"), plate_index == 0);
+        if plate_index == 0 {
+            assert_eq!(profile.preset["enable_support"], "1");
+            assert_eq!(profile.preset["support_critical_regions_only"], "0");
+        }
+        let off = PresetRequest { support_mode: SupportModeOverride::Off, ..req };
+        assert_eq!(st.checked_preset(&off, Some(target)).is_err(), plate_index == 0);
+    }
 }
 
 #[test]

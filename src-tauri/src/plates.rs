@@ -32,6 +32,7 @@ pub struct PlateDto {
 }
 
 pub(super) struct PrintPlate {
+    pub neck_support: bool,
     pub range: Range<usize>,
     pub joints: JointSummary,
     pub margin_mm: f32,
@@ -102,6 +103,7 @@ pub(super) fn arrange(
                 .map(|(_, r)| r),
         );
         plates.push(PrintPlate {
+            neck_support: placements.iter().any(|p| p.reason == "neck"),
             range: start..order.len(),
             joints,
             margin_mm: margin,

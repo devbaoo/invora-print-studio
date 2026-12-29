@@ -58,8 +58,8 @@ pub(super) fn analyze_plate(
         nozzle,
         req.archetype_override,
     )?;
-    if !output.plates.is_empty() {
-        quality_recommendations(&mut analysis, parts, nozzle);
+    if let Some(plate) = output.plates.get(plate_index) {
+        quality_recommendations(&mut analysis, parts, nozzle, plate.neck_support);
     }
     Ok(AnalyzedOutput {
         analysis,
@@ -75,7 +75,16 @@ pub(super) fn quality_recommendations(
     a: &mut AnalysisReport,
     parts: &[invora_print_studio::PartMesh],
     nozzle: f64,
+    neck_support: bool,
 ) {
+    // An upright head rests on the peg tip; its collar needs support even on a mixed plate.
+    if neck_support {
+        let rec = &mut a.recommendations;
+        rec.support_mode = "tree-organic".into();
+        rec.support_critical_regions_only = false;
+        rec.brim_mode = "strong".into();
+        rec.brim_width_mm = rec.brim_width_mm.max(8.);
+    }
     for (part, &contact) in parts.iter().zip(&a.bed_contact_by_body_mm2) {
         let Some((lo, hi)) = part.mesh.bbox() else {
             continue;
@@ -136,6 +145,19 @@ impl AppState {
         } else {
             invora_print_studio::preset::generate_plate_preset(&plate_req, analysis, &self.env)?
         };
+        if output.plates.get(target.plate_index).is_some_and(|p| p.neck_support) {
+            let notice = PresetNotice {
+                code: "neck_support".into(), kind: "action".into(),
+                en: "The head prints neck-down. Keep supports enabled and check the neck, chin and first layer in the slicer.".into(),
+                vi: "Đầu in từ cổ lên. Bật support và kiểm tra vùng cổ, dưới cằm và lớp đầu tiên trong phần mềm cắt lớp.".into(),
+            };
+            if bundle.preset.get("enable_support").and_then(|v| v.as_str()) != Some("1") {
+                bundle.validation.valid = false;
+                bundle.validation.errors.push(notice.en.clone());
+            }
+            bundle.warnings.push(notice.en.clone());
+            bundle.notices.push(notice);
+        }
         let joints = output.plate_joints(target.plate_index);
         if output.surface {
             if let (Some(wall), Some(depth), Some(diameter)) =

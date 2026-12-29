@@ -246,13 +246,13 @@ pub(super) fn cut_items(mut cuts: Vec<CutSpecDto>) -> Result<(bool, Vec<MultiCut
             .map(Vec3::from)
             .collect();
         if surface {
-            if c.stroke_kind.as_deref() != Some("seam") {
-                return Err("Không kết hợp đường tách bề mặt với kiểu cắt khác.".into());
-            }
-            if !c.closed_contour
-                || c.allow_unjointed
-                || !(4..=128).contains(&points.len())
-                || !points.iter().all(|p| p.is_finite())
+            let local = c.stroke_kind.is_none() && !c.closed_contour && points.is_empty()
+                && c.stroke_normals.as_ref().is_none_or(Vec::is_empty)
+                && c.radius_mm.is_some_and(|r| r.is_finite() && r > 0.)
+                && Vec3::from(c.origin).is_finite();
+            let seam = c.stroke_kind.as_deref() == Some("seam") && c.closed_contour
+                && (4..=128).contains(&points.len()) && points.iter().all(|p| p.is_finite());
+            if !(local || seam) || c.allow_unjointed
                 || Vec3::from(c.normal).try_normalize().is_none()
                 || !matches!(c.joint.as_str(), "square_auto" | "square" | "keyed" | "tapered")
                 || ![c.radial_clear, c.axial_clear, c.min_wall]
@@ -264,17 +264,18 @@ pub(super) fn cut_items(mut cuts: Vec<CutSpecDto>) -> Result<(bool, Vec<MultiCut
                 return Err(format!(
                     "seam:{}:{}:Invalid surface settings",
                     c.id,
-                    if !c.closed_contour || !(4..=128).contains(&points.len()) {
+                    if !(local || seam) {
                         "loop"
                     } else {
                         "joint"
                     }
                 ));
             }
-            items.push(MultiCutItem::Seam(SurfaceSeam {
-                spec: c.into(),
-                points,
-            }));
+            items.push(if local {
+                MultiCutItem::Plane { spec: c.into(), allow_unjointed: false }
+            } else {
+                MultiCutItem::Seam(SurfaceSeam { spec: c.into(), points })
+            });
         } else if !matches!(c.stroke_kind.as_deref(), None | Some("ring" | "patch")) {
             return Err("Kiểu đường cắt không được hỗ trợ.".into());
         } else if c.closed_contour {
