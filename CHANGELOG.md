@@ -1,5 +1,13 @@
 # Changelog
 
+## 0.9.0 - Figure Fit and Smart Print Layout
+
+- Arrange split surface parts on one or more print plates and inspect the actual export poses. Generate and install matching Creality Process presets per plate.
+- Improve Auto PLA figure profiles on the SPARKX i7 with a 0.4 mm nozzle: 0.08 mm layers, denser top surfaces and a tuned support interface.
+- Default new desktop cuts to chamfered square pegs with 0.12–0.15 mm of automatic side clearance. Retain manual fit and legacy joint choices.
+- Preserve mating rims, protect previous joints during later cuts, and reject open square-joint meshes.
+- Add a printable gauge for 0.12, 0.15 and 0.20 mm per-side fit. Confirm fit on your printer before printing the full figure.
+
 ## 0.3.0
 
 Rebrand to **Invora Print Studio** (crate `invora-print-studio`, binary `invora-studio`).

@@ -1,6 +1,6 @@
 [package]
 name = "invora-print-studio"
-version = "0.8.2"
+version = "0.9.0"
 authors = ["Invora"]
 repository = "https://github.com/devbaoo/invora-print-studio"
 edition = "2021"
