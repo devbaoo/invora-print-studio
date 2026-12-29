@@ -114,6 +114,13 @@ impl AppState {
         };
         let (analysis, output) = self.geometry.layout_for(target, req)?;
         let mut plate_req = req.clone();
+        // A split can turn a figurine into a flat-looking part (or vice versa).
+        // Carry only that intent, not the original dimensions, support or cost data.
+        if let Some(source) = self.analysis.as_ref() {
+            if req.auto_figure_finish(Some(source)) != req.auto_figure_finish(Some(analysis)) {
+                plate_req.archetype_override = Some(source.classification.archetype);
+            }
+        }
         if output.plates.len() > 1 {
             let base = req
                 .preset_name

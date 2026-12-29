@@ -329,7 +329,7 @@ mod tests {
     }
 
     #[test]
-    fn test_synthetic_tall_figurine_everywhere_organic_lightning() {
+    fn test_synthetic_tall_figurine_everywhere_organic_gyroid() {
         let mut fig = MeshBuilder::default();
         // Wide base plinth (>= 1200 mm^2 footprint)
         fig.add_box(0.0, 45.0, 0.0, 45.0, 0.0, 20.0);
@@ -365,7 +365,7 @@ mod tests {
         assert_eq!(get_str(&bundle.preset, "enable_support"), "1");
         assert_eq!(get_str(&bundle.preset, "support_on_build_plate_only"), "0");
         assert_eq!(get_str(&bundle.preset, "support_style"), "organic");
-        assert_eq!(get_str(&bundle.preset, "sparse_infill_pattern"), "lightning");
+        assert_eq!(get_str(&bundle.preset, "sparse_infill_pattern"), "gyroid");
         assert_eq!(
             get_str(&bundle.preset, "tree_support_adaptive_layer_height"),
             "0"
@@ -382,7 +382,7 @@ mod tests {
         );
         assert_eq!(get_str(&bundle.preset, "travel_acceleration"), "2800");
         assert_eq!(get_str(&bundle.preset, "support_interface_pattern"), "rectilinear");
-        assert_eq!(get_str(&bundle.preset, "support_interface_top_layers"), "3");
+        assert_eq!(get_str(&bundle.preset, "support_interface_top_layers"), "4");
         assert_eq!(get_str(&bundle.preset, "support_base_pattern"), "hollow");
         assert_eq!(get_str(&bundle.preset, "speed_limit_to_height_enable"), "1");
         assert_eq!(get_str(&bundle.preset, "wipe_before_external_loop"), "0");

@@ -537,6 +537,7 @@ fn waist_preset_matches_reopened_plate_and_uses_no_source_slicer_data() {
     st.analysis = Some(analyze_3mf(&input, req.material.process_class(), 0.4, None).unwrap());
     st.slicer_metrics = parse_3mf_slicer_metadata(&input);
     let original = st.preset_for(&req, None).unwrap();
+    assert_eq!(original.effective.layer_height_mm, "0.08");
     let old_cost = compute_current_cost(&st, &req, &power, None);
     // Ordered CAD knots from the real belt test in tests/surface_seams.rs.
     let belt = [
@@ -623,7 +624,13 @@ fn waist_preset_matches_reopened_plate_and_uses_no_source_slicer_data() {
         // Re-apply plate-only recommendations using only the reopened geometry.
         layout::quality_recommendations(&mut loaded, &restored, 0.4);
         loaded.file.clone_from(&direct.analysis.file);
-        let bundle = generate_process_preset(&req, Some(&loaded), &st.env).unwrap();
+        // Reopening the bare 3MF loses the source model's figure classification.
+        let reopened_req = PresetRequest {
+            archetype_override: Some(invora_print_studio::Archetype::FigurineTrophy),
+            ..req.clone()
+        };
+        assert_eq!(direct.bundle.effective.layer_height_mm, "0.08");
+        let bundle = generate_process_preset(&reopened_req, Some(&loaded), &st.env).unwrap();
         let cost = compute_cost_breakdown(
             bundle.cost_estimate.as_ref().unwrap(),
             req.material,
@@ -927,6 +934,48 @@ fn installation_confirms_the_exact_companion_and_process_paths_before_writing() 
             .len(),
         2
     );
+}
+
+#[test]
+fn split_figure_keeps_its_finish_and_uses_actual_plate_metrics() {
+    use invora_print_studio::{Archetype, LayerHeightChoice, SupportModeOverride};
+    let path = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../tests/fixtures/figurine_hair.3mf");
+    let source = analyze_3mf(&path, "PLA", 0.4, None).unwrap();
+    assert_eq!(source.classification.archetype, Archetype::FigurineTrophy);
+    let mut st = AppState {
+        analysis: Some(source),
+        env: CrealityEnv::default(),
+        ..Default::default()
+    };
+    st.geometry.start_load(1).unwrap();
+    st.geometry.finish_load(1).unwrap();
+    st.geometry.start_split(1, 42).unwrap();
+    st.geometry.publish(1, 42, split_cube_plates().1).unwrap();
+    let mut req = PresetRequest {
+        support_mode: SupportModeOverride::TreeOrganic,
+        ..Default::default()
+    };
+    let target = AnalysisTarget { result_id: 42, analysis_id: 1, plate_index: 0 };
+    let out = st.geometry.begin_analysis(target).unwrap();
+    let data = layout::analyze_plate(&out, &req, false, 0).unwrap();
+    assert_ne!(data.analysis.classification.archetype, Archetype::FigurineTrophy);
+    let height = data.analysis.bbox_mm.z;
+    assert_ne!(height, st.analysis.as_ref().unwrap().bbox_mm.z);
+    let dto = finish_analysis(&mut st, target, &req, &PowerSettings::default(), data).unwrap();
+    let b = dto.bundle;
+    assert_eq!(b.effective.layer_height_mm, "0.08");
+    assert_eq!(b.effective.part_height_mm, height);
+    assert_eq!(b.effective.infill_pattern, "gyroid");
+    assert_eq!(b.effective.infill_density_pct, 15);
+    assert_eq!(b.preset["top_shell_layers"], "12");
+    assert_eq!(b.preset["support_interface_top_layers"], "4");
+    assert_eq!(b.preset["support_interface_spacing"], "0.20");
+    assert!(b.validation.valid);
+    req.layer_height = LayerHeightChoice::Lh016;
+    req.support_mode = SupportModeOverride::Off;
+    let manual = st.preset_for(&req, Some(target)).unwrap();
+    assert_eq!(manual.effective.layer_height_mm, "0.16");
+    assert_eq!(manual.preset["enable_support"], "0");
 }
 
 #[test]

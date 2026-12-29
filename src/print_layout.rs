@@ -420,7 +420,8 @@ impl<'a> Model<'a> {
         for pose in &mut candidates {
             let p = &mut pose.placement;
             let support = (1. - (p.overhang_mm2 - least) / span) * (1. - least / self.area);
-            p.score = (p.score + 20. * support).clamp(0., 100.);
+            let support_weight = if self.joints.is_empty() { 20. } else { 10. };
+            p.score = (p.score + support_weight * support).clamp(0., 100.);
         }
         candidates
             .into_iter()
@@ -508,8 +509,14 @@ impl<'a> Model<'a> {
             0.5 * (contact.sqrt() / height).min(1.) + 0.5 * (inset * 4. / height).min(1.);
         let cost =
             1. / (1. + height / self.area.sqrt() + 4. * support_height / (self.area * height));
-        // The remaining 20 points require the range of feasible support areas.
-        let score = 35. * outside + 25. * joint + 15. * stability + 5. * cost;
+        // On jointed parts, trade ten points of generic support area for a clean
+        // mating rim. On plain parts, prefer exposed detail over a constant joint bonus.
+        let finish = if self.joints.is_empty() {
+            60. * outside
+        } else {
+            35. * outside + 35. * joint
+        };
+        let score = finish + 15. * stability + 5. * cost;
         if !score.is_finite() {
             return None;
         }

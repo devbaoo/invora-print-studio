@@ -241,6 +241,42 @@ fn two_ended_post() -> (MultiSplitResult, usize) {
 }
 
 #[test]
+fn favors_an_upward_socket_over_a_broader_bed_contact() {
+    let (mut r, _) = two_ended_post();
+    r.reports.truncate(1);
+    r.joint_pairs.truncate(1);
+    r.reports[0].plane_normal = Vec3::NEG_Z;
+    r.reports[0].joints[0].center_3d = Vec3::NEG_Z * 5.;
+    let socket = r.joint_pairs[0].socket_part;
+    for part in &mut r.parts {
+        part.part.mesh = block(10., 10., 10.);
+    }
+    // Two stable bases: the broad mating face and a narrower, raised pad.
+    let mut body = block(24., 24., 10.);
+    body.t.drain(2..4);
+    for z in [5., 10.] {
+        for (x, y) in [(-8., -8.), (8., -8.), (8., 8.), (-8., 8.)] {
+            body.v.push(Vec3::new(x, y, z));
+        }
+    }
+    for base in [4, 8] {
+        for i in 0..4 {
+            let (a, b) = (base + i, base + (i + 1) % 4);
+            body.t.extend([[a, b, b + 4], [a, b + 4, a + 4]]);
+        }
+    }
+    body.t.extend([[12, 13, 14], [12, 14, 15]]);
+    assert!(body.is_watertight());
+    r.parts[socket].part.mesh = body;
+    let bed = [100., 100., 16.];
+    let plates = plan(&r, bed, &[], &[]).unwrap();
+    let p = plates.iter().flatten().find(|p| p.part_index == socket).unwrap();
+    posed(p, &r, 8., bed);
+    assert!((Quat::from_array(p.quat) * Vec3::NEG_Z).z > 0.99);
+    assert!((p.contact_mm2 - 256.).abs() < 0.01);
+}
+
+#[test]
 fn floating_shoulders_in_the_first_layer_do_not_rescue_peg_only_contact() {
     let (mut r, mid) = two_ended_post();
     let bed = [40., 40., 100.]; // Both 24 mm shoulders fit exactly. No tilt allowed.

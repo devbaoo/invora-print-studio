@@ -337,6 +337,18 @@ pub struct PresetRequest {
     pub price_per_kg_vnd: Option<f64>,
 }
 
+impl PresetRequest {
+    /// Only the standard PLA process and stock i7 0.4 mm nozzle are tuned for this finish.
+    pub fn auto_figure_finish(&self, analysis: Option<&AnalysisReport>) -> bool {
+        self.layer_height == LayerHeightChoice::Auto
+            && self.printer == "SPARKX i7"
+            && self.nozzle == "0.4"
+            && self.material.process_class() == "PLA"
+            && self.archetype_override.or_else(|| analysis.map(|a| a.classification.archetype))
+                == Some(Archetype::FigurineTrophy)
+    }
+}
+
 impl Default for PresetRequest {
     fn default() -> Self {
         Self {
@@ -1077,8 +1089,11 @@ fn generate_with_stock_layer(
         .unwrap_or(20.0);
 
     // 3. Layer height
-    let lh_str = if let Some(s) = stock.or_else(||req.layer_height.as_mm_str()) {
+    let figure_finish = req.auto_figure_finish(analysis);
+    let lh_str = if let Some(s) = stock.or_else(|| req.layer_height.as_mm_str()) {
         s.to_string()
+    } else if figure_finish {
+        "0.08".to_string()
     } else if let Some(a) = analysis {
         snap_layer_height(a.recommendations.layer_height)
     } else {
@@ -1224,9 +1239,14 @@ fn generate_with_stock_layer(
         }
         ToggleOverride::Auto => {
             if let Some(a) = analysis {
-                a.recommendations.iron_flat_top
+                let flat_figure = figure_finish
+                    && a.flat_top_ratio >= 0.45
+                    && a.flat_top_zmax_mm2 >= 150.0
+                    && !a.color_analysis.recommend_face_down;
+                let flat_part = a.recommendations.iron_flat_top
+                    && matches!(archetype, Archetype::KeychainFlat | Archetype::FunctionalCase);
+                (flat_figure || flat_part)
                     && matches!(mat_class, "PLA" | "PLA-Matte")
-                    && matches!(archetype, Archetype::KeychainFlat | Archetype::FunctionalCase)
                     && orientation_mode == "face-up"
                     && !a.is_curved_top
                     && !a.is_stepped_top
@@ -1329,7 +1349,7 @@ fn generate_with_stock_layer(
 
     let infill_pattern = if let Some(ref p) = req.infill_pattern_override {
         p.clone()
-    } else if mat_class == "TPU" {
+    } else if figure_finish || mat_class == "TPU" {
         "gyroid".to_string()
     } else if let Some(a) = analysis {
         let p = a.recommendations.infill_pattern.as_str();
@@ -1344,6 +1364,8 @@ fn generate_with_stock_layer(
 
     let infill_density_pct = if let Some(d) = req.infill_density_override {
         d
+    } else if figure_finish {
+        15
     } else if let Some(a) = analysis {
         a.recommendations.infill_density_pct
     } else {
@@ -1533,7 +1555,7 @@ fn generate_with_stock_layer(
             "0.38"
         },
     );
-    put("top_solid_infill_flow_ratio", "0.98");
+    put("top_solid_infill_flow_ratio", if figure_finish { "1.00" } else { "0.98" });
     put("ironing_type", "no ironing");
 
     // Infill
@@ -1628,6 +1650,11 @@ fn generate_with_stock_layer(
             ((0.68 / lh_float).ceil() as u32).max(3),
             "0.68",
         )
+    };
+    let (min_top_layers, top_thick) = if figure_finish {
+        (12, "0.96")
+    } else {
+        (min_top_layers, top_thick)
     };
     put("top_shell_layers", &min_top_layers.to_string());
     put("top_shell_thickness", top_thick);
@@ -1802,7 +1829,7 @@ fn generate_with_stock_layer(
     put("outer_wall_speed", outer_spd);
     put("inner_wall_speed", inner_spd);
     put("sparse_infill_speed", infill_spd);
-    put("top_surface_speed", top_spd);
+    put("top_surface_speed", if figure_finish { "28" } else { top_spd });
     put("outer_wall_acceleration", outer_acc);
     put("inner_wall_acceleration", &inner_acc_str);
     put("top_surface_acceleration", top_acc);
@@ -1915,7 +1942,9 @@ fn generate_with_stock_layer(
                     format!("{:.2}", tz.parse::<f64>().unwrap_or(0.20) + 0.02)
                 };
                 let (sp, bsp, spd) =
-                    if matches!(mat_class, "PLA-Matte" | "PLA-Silk" | "PETG" | "TPU") {
+                    if figure_finish {
+                        ("0.20", "0.38", "25")
+                    } else if matches!(mat_class, "PLA-Matte" | "PLA-Silk" | "PETG" | "TPU") {
                         (
                             if lh_float <= 0.12 { "0.32" } else { "0.36" },
                             "0.45",
@@ -1941,7 +1970,7 @@ fn generate_with_stock_layer(
                 (
                     tz,
                     bz,
-                    "3",
+                    if figure_finish { "4" } else { "3" },
                     if on_plate_only == "1" { "0" } else { "2" },
                     sp,
                     bsp,
