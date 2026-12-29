@@ -29,7 +29,12 @@ jobs:
       - name: Build app
         working-directory: src-tauri
         run: cargo build --release --features tauri/custom-protocol
+      - name: Package Windows installer
+        run: .\ui\node_modules\.bin\tauri.cmd bundle --bundles nsis --ci --no-binary-patching
       - uses: softprops/action-gh-release@v2
         with:
-          files: src-tauri/target/release/invora-print-studio.exe
+          fail_on_unmatched_files: true
+          files: |
+            src-tauri/target/release/invora-print-studio.exe
+            src-tauri/target/release/bundle/nsis/*-setup.exe
           generate_release_notes: true
